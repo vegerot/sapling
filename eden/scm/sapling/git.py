@@ -731,11 +731,12 @@ def _syncfromgit(repo, refnames=None):
         repo.changelog  # trigger updating metalog
 
 
-def urlremote(ui, source):
+def urlremote(ui, source, push=False):
     """normalize source into (url, remotename)"""
     source = source or "default"
     if source in ui.paths:
-        url = ui.paths[source].rawloc
+        path = ui.paths[source]
+        url = (path.pushloc or path.rawloc) if push else path.rawloc
     else:
         url = source
         name = ui.paths.getname(source)
@@ -793,7 +794,7 @@ def push(repo, dest, pushnode_to_pairs, force=False):
     If force is True, enable non-fast-forward moves.
     If pushnode is None, delete the remote bookmark.
     """
-    url, remote = urlremote(repo.ui, dest)
+    url, remote = urlremote(repo.ui, dest, push=True)
     refspecs = []
     refname_to_node_pairs = []
     for pushnode, to in pushnode_to_pairs:
