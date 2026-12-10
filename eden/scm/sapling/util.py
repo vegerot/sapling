@@ -467,11 +467,17 @@ def version():
 def versionagedays() -> int:
     """Returns approximate age in days of the current version, or 0 if not available."""
     try:
-        approxbuilddate = datetime.datetime.strptime(
-            str(bindings.version.DATE_INT), "%Y%m%d"
-        )
-        now = datetime.datetime.now()
-        return (now - approxbuilddate).days
+        v = version()
+        parts = remod.split(r"[_\.\-+]", v)
+        for part in parts:
+            if len(part) == 8 and part.isdigit():
+                try:
+                    approxbuilddate = datetime.datetime.strptime(part, "%Y%m%d")
+                    now = datetime.datetime.now()
+                    return max(0, (now - approxbuilddate).days)
+                except ValueError:
+                    pass
+        return 0
     except Exception:
         return 0
 
