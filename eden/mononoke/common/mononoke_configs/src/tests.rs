@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use cached_config::ConfigHandle;
 use cached_config::ModificationTime;
 use cached_config::TestSource;
 use metaconfig_parser::ConfigurationError;
@@ -96,6 +97,7 @@ fn configs_with_manifest(
     )));
     cfg.repo_config_store = Some(store.clone());
     cfg.config_store = Some(store);
+    cfg.tier_name = Some(TEST_TIER.to_string());
     cfg
 }
 
@@ -287,6 +289,14 @@ pub(crate) fn marked_repo_spec_json(repo_id: i32, repo_name: &str, mark: &str) -
         ..Default::default()
     };
     serde_json::to_string(&spec).expect("RepoSpec serializes")
+}
+
+/// Finding unlisted repos by name switched `on`, for every repo.
+pub(crate) fn unlisted_repos_knob(on: bool) -> justknobs::test_helpers::JustKnobsInMemory {
+    justknobs::test_helpers::JustKnobsInMemory::new(HashMap::from([(
+        crate::spec_provider::RESOLVE_UNLISTED_REPOS_KNOB.to_string(),
+        justknobs::test_helpers::KnobVal::Bool(on),
+    )]))
 }
 
 /// MononokeConfigs with a manifest listing `entries`, a valid named storage,

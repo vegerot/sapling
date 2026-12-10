@@ -136,18 +136,12 @@ TEST(EdenServiceHandlerTest, classifyScopeMove) {
               RelativePathPiece{rename.from},
               RelativePathPiece{rename.to},
               RelativePathPiece{root},
-              included))
+              included,
+              CaseSensitivity::Sensitive))
           << rename.from << " -> " << rename.to << " with root " << root;
     }
   };
 
-  expectScopeMoves(
-      "",
-      {},
-      {
-          {"a", "b", ScopeMove::None},
-          {"a", "", ScopeMove::None},
-      });
   // changesSinceV2 uses root as the included root when the caller gives none.
   expectScopeMoves(
       "a/b",
@@ -161,22 +155,44 @@ TEST(EdenServiceHandlerTest, classifyScopeMove) {
           {"a/b/c", "z", ScopeMove::None},
       });
   expectScopeMoves(
-      "",
-      {RelativePath{"x/a/b"}},
-      {
-          {"x/a", "x/a2", ScopeMove::WithinRoot},
-          {"x/a", "", ScopeMove::Lost},
-          {"", "x/a", ScopeMove::Lost},
-          {"x/a/b", "x/c", ScopeMove::None},
-      });
-  expectScopeMoves(
       "x",
       {RelativePath{"x/a/b"}},
       {
           {"x/a", "x/a2", ScopeMove::WithinRoot},
           {"x/a", "y/a", ScopeMove::Lost},
           {"y/a", "x/a", ScopeMove::Lost},
+          {"x/a/b", "x/c", ScopeMove::None},
       });
+}
+
+TEST(EdenServiceHandlerTest, classifyScopeMoveUsesCaseSensitivity) {
+  const std::vector<RelativePath> included{RelativePath{"src"}};
+  EXPECT_EQ(
+      ScopeMove::None,
+      classifyScopeMove(
+          "Src"_relpath,
+          "archive"_relpath,
+          "src"_relpath,
+          included,
+          CaseSensitivity::Sensitive));
+  EXPECT_EQ(
+      ScopeMove::Lost,
+      classifyScopeMove(
+          "Src"_relpath,
+          "archive"_relpath,
+          "src"_relpath,
+          included,
+          CaseSensitivity::Insensitive));
+
+  const std::vector<RelativePath> includedBelow{RelativePath{"src/a/b"}};
+  EXPECT_EQ(
+      ScopeMove::WithinRoot,
+      classifyScopeMove(
+          "SRC/a"_relpath,
+          "SRC/b"_relpath,
+          "src"_relpath,
+          includedBelow,
+          CaseSensitivity::Insensitive));
 }
 
 TEST(

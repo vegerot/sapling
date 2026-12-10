@@ -75,14 +75,20 @@ pushes are plain `sl push --to main`.
 
 `monolode clone` generates the Sapling config for the repo
 (`monolode saplingrc mymononoke` prints where it is) and clones with it.
-For a Git repo, `monolode clone <repo> <dir>` uses `git clone` and saves
-the local deployment's certificates in the clone's config, so later
-fetches and pushes work too. Git branches are bookmarks with a `heads/`
+For a Git repo, `monolode clone <repo> <dir>` uses `git clone` with the
+local deployment's certificates, and the clone keeps them for later
+fetches and pushes. Clones name the repo `monolode:<repo>`, which the
+generated configs map to the server's current port, so a clone keeps
+working if a restart has to move a server to a new port. Git branches are bookmarks with a `heads/`
 prefix (`heads/main`), and `create-repo --git` points `HEAD` at
 `heads/main`, so a plain clone checks it out. To make some commits without
 a client, `monolode testtool drawdag -R mymononoke --derive-all` accepts
 the usual drawdag input on stdin (`# bookmark: B heads/main` for a Git
 repo).
+
+Commit cloud works too: `sl cloud join` connects a clone to your
+workspace, and `sl cloud sync` shares its draft commits with other clones
+of the same repo.
 
 For SCS, `monolode scsc log --repo mymononoke -B main` runs scsc with
 the deployment's bound SCS address and certificate environment set for

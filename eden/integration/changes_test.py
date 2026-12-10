@@ -9,6 +9,7 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -19,6 +20,8 @@ from eden.fs.service.eden.thrift_types import (
     ChangesSinceV2Params,
     CommitTransition,
     DirectoryRenamed,
+    DIS_ENABLE_FLAGS,
+    DIS_NOT_RECURSIVE,
     Dtype,
     FaultDefinition,
     LostChanges,
@@ -29,6 +32,7 @@ from eden.fs.service.eden.thrift_types import (
     Renamed,
     Replaced,
     StateEntered,
+    SyncBehavior,
     SynchronizeWorkingCopyParams,
     UnblockFaultArg,
 )
@@ -624,52 +628,118 @@ class ChangesTestCommon(testBase):
             position = await client.getCurrentJournalPosition(self.mount_path_bytes)
             await self.rename_async("a/b", "a/b2")
             changes = await self.getChangesSinceV2(position=position, root=b"a/b")
-            if sys.platform == "win32":
-                # FIXME: ProjFS does not return LostChanges(UNKNOWN) when root
-                # is renamed away.
-                self.assertEqual(changes.changes, [])
-            else:
-                self.assertEqual(changes.changes, expected_lost)
+            self.assertEqual(changes.changes, expected_lost)
 
             position = await client.getCurrentJournalPosition(self.mount_path_bytes)
             await self.rename_async("a/b2", "a/b")
             changes = await self.getChangesSinceV2(position=position, root=b"a/b")
-            if sys.platform == "win32":
-                # FIXME: ProjFS does not return LostChanges(UNKNOWN) when a
-                # directory is renamed into root.
-                self.assertTrue(
-                    self.check_changes(
-                        changes.changes,
-                        [buildSmallChange(Added, Dtype.REGULAR, path=b"file")],
-                    )
-                )
-            else:
-                self.assertEqual(changes.changes, expected_lost)
+            self.assertEqual(changes.changes, expected_lost)
 
             position = await client.getCurrentJournalPosition(self.mount_path_bytes)
             await self.rename_async("a", "a2")
             changes = await self.getChangesSinceV2(position=position, root=b"a/b")
-            if sys.platform == "win32":
-                # FIXME: ProjFS does not return LostChanges(UNKNOWN) when an
-                # ancestor of root is renamed away.
-                self.assertEqual(changes.changes, [])
-            else:
-                self.assertEqual(changes.changes, expected_lost)
+            self.assertEqual(changes.changes, expected_lost)
 
             position = await client.getCurrentJournalPosition(self.mount_path_bytes)
             await self.rename_async("a2", "a")
             changes = await self.getChangesSinceV2(position=position, root=b"a/b")
+            self.assertEqual(changes.changes, expected_lost)
+
+    async def test_rename_ancestor_of_included_root(self):
+        await self.mkdir_async("x/a/b")
+        await self.repo_write_file("x/a/b/file", "contents")
+        async with self.get_async_thrift_client() as client:
             if sys.platform == "win32":
-                # FIXME: ProjFS does not return LostChanges(UNKNOWN) when a
-                # directory is renamed into root.
+                await client.synchronizeWorkingCopy(
+                    self.mount_path_bytes, SynchronizeWorkingCopyParams()
+                )
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            await self.rename_async("x/a", "x/a2")
+            changes = await self.getChangesSinceV2(
+                position=position, included_roots=["x/a/b"]
+            )
+            # Without root, a rename of an ancestor of an included root is not
+            # reported.
+            self.assertEqual(changes.changes, [])
+
+            rooted_changes = await self.getChangesSinceV2(
+                position=position, root=b"x", included_roots=["a/b"]
+            )
+            self.assertTrue(
+                self.check_changes(
+                    rooted_changes.changes,
+                    [
+                        buildLargeChange(
+                            DirectoryRenamed,
+                            from_bytes=b"a",
+                            to_bytes=b"a2",
+                        ),
+                    ],
+                )
+            )
+
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            await self.rename_async("x/a2", "x/a")
+            changes = await self.getChangesSinceV2(
+                position=position, included_roots=["x/a/b"]
+            )
+            if sys.platform == "win32":
+                # ProjFS journals the additions under the new path.
                 self.assertTrue(
                     self.check_changes(
                         changes.changes,
-                        [buildSmallChange(Added, Dtype.REGULAR, path=b"file")],
+                        [
+                            buildSmallChange(Added, Dtype.DIR, path=b"x/a/b"),
+                            buildSmallChange(Added, Dtype.REGULAR, path=b"x/a/b/file"),
+                        ],
                     )
                 )
             else:
-                self.assertEqual(changes.changes, expected_lost)
+                self.assertEqual(changes.changes, [])
+
+            rooted_changes = await self.getChangesSinceV2(
+                position=position, root=b"x", included_roots=["a/b"]
+            )
+            expected_rooted = [
+                buildLargeChange(
+                    DirectoryRenamed,
+                    from_bytes=b"a2",
+                    to_bytes=b"a",
+                ),
+            ]
+            if sys.platform == "win32":
+                expected_rooted = [
+                    buildSmallChange(Added, Dtype.DIR, path=b"a/b"),
+                    buildSmallChange(Added, Dtype.REGULAR, path=b"a/b/file"),
+                    *expected_rooted,
+                ]
+            self.assertTrue(self.check_changes(rooted_changes.changes, expected_rooted))
+
+            await self.mkdir_async("y")
+            if sys.platform == "win32":
+                await client.synchronizeWorkingCopy(
+                    self.mount_path_bytes, SynchronizeWorkingCopyParams()
+                )
+            expected_lost = [
+                buildLargeChange(
+                    LostChanges,
+                    lost_change_reason=LostChangesReason.UNKNOWN,
+                ),
+            ]
+
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            await self.rename_async("x/a", "y/a")
+            changes = await self.getChangesSinceV2(
+                position=position, root=b"x", included_roots=["a/b"]
+            )
+            self.assertEqual(changes.changes, expected_lost)
+
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            await self.rename_async("y/a", "x/a")
+            changes = await self.getChangesSinceV2(
+                position=position, root=b"x", included_roots=["a/b"]
+            )
+            self.assertEqual(changes.changes, expected_lost)
 
     async def test_sequence_race(self):
         async with self.get_async_thrift_client() as client:
@@ -801,6 +871,59 @@ class ChangesTestCommon(testBase):
                 position.sequenceNumber + 19,
                 msg=f"{sequence_result}, {position.sequenceNumber}",
             )
+
+
+@testcase.eden_repo_test(case_sensitivity_dependent=True)
+class ChangesRenameCaseTest(testBase):
+    async def test_rename_root_case_sensitivity(self) -> None:
+        await self.mkdir_async("Src/pkg")
+        async with self.get_async_thrift_client() as client:
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+        await self.rename_async("Src", "archive")
+        expected = (
+            []
+            if self.is_case_sensitive
+            else [
+                buildLargeChange(
+                    LostChanges, lost_change_reason=LostChangesReason.UNKNOWN
+                )
+            ]
+        )
+        for root in (b"src", b"src/pkg"):
+            with self.subTest(root=root):
+                changes = await self.getChangesSinceV2(position=position, root=root)
+                self.assertEqual(changes.changes, expected)
+
+    async def test_rename_excluded_ancestor_of_included_root(self) -> None:
+        await self.mkdir_async("root/src")
+        await self.mkdir_async("root/generated/pkg")
+        async with self.get_async_thrift_client() as client:
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+        await self.repo_write_file("root/src/test_file", "contents", add=False)
+        before = await self.getChangesSinceV2(
+            position=position, root=b"root", included_roots=["src"]
+        )
+        self.assertIn(
+            buildSmallChange(Added, Dtype.REGULAR, path=b"src/test_file"),
+            before.changes,
+        )
+
+        await self.rename_async("root/generated", "generated")
+        lost = [
+            buildLargeChange(LostChanges, lost_change_reason=LostChangesReason.UNKNOWN)
+        ]
+        for excluded_root, expected in (
+            ("generated", before.changes),
+            ("Generated", lost if self.is_case_sensitive else before.changes),
+        ):
+            with self.subTest(excluded_root=excluded_root):
+                changes = await self.getChangesSinceV2(
+                    position=position,
+                    root=b"root",
+                    included_roots=["src", "generated/pkg"],
+                    excluded_roots=[excluded_root],
+                )
+                self.assertEqual(changes.changes, expected)
 
 
 @testcase.eden_repo_test
@@ -1087,6 +1210,8 @@ class ChangesTestNix(JournalTestBase):
     async def test_replace_folder_ancestor_of_included_root(self):
         self.eden_repo.mkdir("test_folder/included")
         self.eden_repo.mkdir("gone_folder")
+        self.eden_repo.mkdir("root/test_folder/included")
+        self.eden_repo.mkdir("root/gone_folder")
         async with self.get_async_thrift_client() as client:
             position = await client.getCurrentJournalPosition(self.mount_path_bytes)
             await self.rename_async("test_folder", "gone_folder")
@@ -1107,6 +1232,17 @@ class ChangesTestNix(JournalTestBase):
             changes = await self.getChangesSinceV2(
                 position=position, included_roots=["test_folder/included"]
             )
+            # Without root, a rename of an ancestor of an included root is not
+            # reported.
+            self.assertEqual(changes.changes, [])
+
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            await self.rename_async("root/test_folder", "root/gone_folder")
+            changes = await self.getChangesSinceV2(
+                position=position,
+                root=b"root",
+                included_roots=["test_folder/included"],
+            )
             self.assertEqual(
                 changes.changes,
                 [
@@ -1115,29 +1251,6 @@ class ChangesTestNix(JournalTestBase):
                         from_bytes=b"test_folder",
                         to_bytes=b"gone_folder",
                     ),
-                ],
-            )
-
-    async def test_rename_excluded_ancestor_of_included_root(self):
-        self.eden_repo.mkdir("root/src")
-        self.eden_repo.mkdir("root/generated/pkg")
-        async with self.get_async_thrift_client() as client:
-            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
-            await self.repo_write_file("root/src/test_file", "contents", add=False)
-            await self.rename_async("root/generated", "generated")
-            changes = await self.getChangesSinceV2(
-                position=position,
-                root=b"root",
-                included_roots=["src", "generated/pkg"],
-                excluded_roots=["generated"],
-            )
-            # excludedRoots takes precedence, so moving generated out of root
-            # does not lose the change under src.
-            self.assertEqual(
-                changes.changes,
-                [
-                    buildSmallChange(Added, Dtype.REGULAR, path=b"src/test_file"),
-                    buildSmallChange(Modified, Dtype.REGULAR, path=b"src/test_file"),
                 ],
             )
 
@@ -1498,84 +1611,6 @@ class ChangesTestNix(JournalTestBase):
 
             self.assertTrue(self.check_changes(changes.changes, expected_changes))
 
-    async def test_rename_ancestor_of_included_root(self):
-        await self.mkdir_async("x/a/b")
-        await self.repo_write_file("x/a/b/file", "contents")
-        async with self.get_async_thrift_client() as client:
-            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
-            await self.rename_async("x/a", "x/a2")
-            changes = await self.getChangesSinceV2(
-                position=position, included_roots=["x/a/b"]
-            )
-            self.assertTrue(
-                self.check_changes(
-                    changes.changes,
-                    [
-                        buildLargeChange(
-                            DirectoryRenamed,
-                            from_bytes=b"x/a",
-                            to_bytes=b"x/a2",
-                        ),
-                    ],
-                )
-            )
-
-            rooted_changes = await self.getChangesSinceV2(
-                position=position, root=b"x", included_roots=["a/b"]
-            )
-            self.assertTrue(
-                self.check_changes(
-                    rooted_changes.changes,
-                    [
-                        buildLargeChange(
-                            DirectoryRenamed,
-                            from_bytes=b"a",
-                            to_bytes=b"a2",
-                        ),
-                    ],
-                )
-            )
-
-            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
-            await self.rename_async("x/a2", "x/a")
-            changes = await self.getChangesSinceV2(
-                position=position, included_roots=["x/a/b"]
-            )
-            self.assertTrue(
-                self.check_changes(
-                    changes.changes,
-                    [
-                        buildLargeChange(
-                            DirectoryRenamed,
-                            from_bytes=b"x/a2",
-                            to_bytes=b"x/a",
-                        ),
-                    ],
-                )
-            )
-
-            await self.mkdir_async("y")
-            expected_lost = [
-                buildLargeChange(
-                    LostChanges,
-                    lost_change_reason=LostChangesReason.UNKNOWN,
-                ),
-            ]
-
-            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
-            await self.rename_async("x/a", "y/a")
-            changes = await self.getChangesSinceV2(
-                position=position, root=b"x", included_roots=["a/b"]
-            )
-            self.assertEqual(changes.changes, expected_lost)
-
-            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
-            await self.rename_async("y/a", "x/a")
-            changes = await self.getChangesSinceV2(
-                position=position, root=b"x", included_roots=["a/b"]
-            )
-            self.assertEqual(changes.changes, expected_lost)
-
     async def test_include_vcs_roots_with_root_rename_and_replace(self):
         async with self.get_async_thrift_client() as client:
             self.mkdir("root")
@@ -1847,14 +1882,20 @@ class ChangesTestWin(WindowsJournalTestBase):
     async def test_rename_folder_root_in_to_out(self):
         self.mkdir("root/test_folder")
         self.mkdir("out/")
+        await self.repo_write_file("root/test_folder/test_file", "contents", add=False)
         async with self.get_async_thrift_client() as client:
+            # Wait for the notifications about test_file, so that none of them
+            # is handled after the rename.
+            await client.synchronizeWorkingCopy(
+                self.mount_path_bytes, SynchronizeWorkingCopyParams()
+            )
             position = await client.getCurrentJournalPosition(self.mount_path_bytes)
-            # ensure that the file change is synced to the new folder
-            await self.syncProjFS(position)
             self.rename("root/test_folder", "out/test_folder")
             position2 = await client.getCurrentJournalPosition(self.mount_path_bytes)
             await self.syncProjFS(position2)
             changes = await self.getChangesSinceV2(position=position, root=b"root")
+            # FIXME: The removal of test_file is not reported, so this should
+            # also return Removed for it.
             expected_changes = [
                 buildSmallChange(
                     Removed,
@@ -1863,6 +1904,10 @@ class ChangesTestWin(WindowsJournalTestBase):
                 )
             ]
             self.assertTrue(self.check_changes(changes.changes, expected_changes))
+            self.assertNotIn(
+                buildSmallChange(Removed, Dtype.REGULAR, path=b"test_folder/test_file"),
+                changes.changes,
+            )
 
     async def test_rename_folder_root_out_to_in(self):
         self.mkdir("out/test_folder")
@@ -1899,14 +1944,25 @@ class ChangesTestWin(WindowsJournalTestBase):
         self.assertGreater(
             after.toPosition.sequenceNumber, before.toPosition.sequenceNumber
         )
-        # FIXME: ProjFS does not return LostChanges(UNKNOWN) when the populated
-        # root is moved away.
-        self.assertEqual(after.changes, [])
+        self.assertEqual(
+            after.changes,
+            [
+                buildLargeChange(
+                    LostChanges, lost_change_reason=LostChangesReason.UNKNOWN
+                )
+            ],
+        )
 
     async def test_move_directory_across_mount(self) -> None:
         await self.mkdir_async("x/a/b")
         await self.repo_write_file("x/a/b/file", "contents", add=False)
         outside = os.path.join(self.tmp_dir, "outside_a")
+        expected_lost = [
+            buildLargeChange(
+                LostChanges,
+                lost_change_reason=LostChangesReason.UNKNOWN,
+            ),
+        ]
         async with self.get_async_thrift_client() as client:
             await client.synchronizeWorkingCopy(
                 self.mount_path_bytes, SynchronizeWorkingCopyParams()
@@ -1922,12 +1978,10 @@ class ChangesTestWin(WindowsJournalTestBase):
             )
             self.assertEqual(changes.changes, [])
 
-            # FIXME: ProjFS does not return LostChanges(UNKNOWN) when an
-            # ancestor of root is moved out of the mount.
             rooted_changes = await self.getChangesSinceV2(
                 position=position, root=b"x/a/b"
             )
-            self.assertEqual(rooted_changes.changes, [])
+            self.assertEqual(rooted_changes.changes, expected_lost)
 
             position = await client.getCurrentJournalPosition(self.mount_path_bytes)
             os.rename(outside, self.get_path("x/a"))
@@ -1948,23 +2002,152 @@ class ChangesTestWin(WindowsJournalTestBase):
                 )
             )
 
-            # FIXME: Moving an ancestor of root into the mount does not report
-            # LostChanges(UNKNOWN).
             rooted_changes = await self.getChangesSinceV2(
                 position=position, root=b"x/a/b"
             )
-            self.assertTrue(
-                self.check_changes(
-                    rooted_changes.changes,
-                    [buildSmallChange(Added, Dtype.REGULAR, path=b"file")],
-                )
+            self.assertEqual(rooted_changes.changes, expected_lost)
+
+    async def create_test_folder(self) -> None:
+        self.mkdir("test_folder/sub_folder")
+        await self.repo_write_file("test_folder/test_file", "contents", add=False)
+        await self.repo_write_file(
+            "test_folder/sub_folder/sub_file", "contents", add=False
+        )
+        async with self.get_async_thrift_client() as client:
+            await client.synchronizeWorkingCopy(
+                self.mount_path_bytes, SynchronizeWorkingCopyParams()
             )
+
+    def assert_test_folder_removed(self, changes) -> None:
+        # FIXME: Nothing reports that the files and the folder under
+        # test_folder are gone, so this should also return Removed for each of
+        # them.
+        self.assertEqual(
+            changes.changes,
+            [buildSmallChange(Removed, Dtype.DIR, path=b"test_folder")],
+        )
+
+    async def test_remove_folder_with_files(self) -> None:
+        await self.create_test_folder()
+        async with self.get_async_thrift_client() as client:
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            fault = "PrjfsDispatcherImpl::fileNotification"
+            # Hold the notifications until the folder is gone, the way a
+            # recursive delete finishes before its first notification is
+            # handled.
+            with self.run_with_blocking_fault(fault, "test_folder.*"):
+                shutil.rmtree(self.get_path("test_folder"))
+                self.wait_on_fault_hit(fault)
+            await client.synchronizeWorkingCopy(
+                self.mount_path_bytes, SynchronizeWorkingCopyParams()
+            )
+            changes = await self.getChangesSinceV2(position=position)
+        self.assert_test_folder_removed(changes)
+
+    async def test_remove_unmaterialized_folder(self) -> None:
+        async with self.get_async_thrift_client() as client:
+            (root,) = await client.debugInodeStatus(
+                self.mount_path_bytes,
+                b"",
+                flags=DIS_ENABLE_FLAGS | DIS_NOT_RECURSIVE,
+                sync=SyncBehavior(),
+            )
+            (entry,) = [e for e in root.entries if e.name == b"the_land"]
+            self.assertFalse(entry.loaded)
+            self.assertFalse(entry.materialized)
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            fault = "PrjfsDispatcherImpl::fileNotification"
+            with self.run_with_blocking_fault(fault, "the_land.*"):
+                shutil.rmtree(self.get_path("the_land"))
+                self.wait_on_fault_hit(fault)
+            await client.synchronizeWorkingCopy(
+                self.mount_path_bytes, SynchronizeWorkingCopyParams()
+            )
+            changes = await self.getChangesSinceV2(position=position)
+        # A directory that matches source control is journaled as a single
+        # removal so removing it does not read its tree from the backing store.
+        self.assertEqual(
+            changes.changes,
+            [buildSmallChange(Removed, Dtype.DIR, path=b"the_land")],
+        )
+
+    async def test_replace_folder_with_file(self) -> None:
+        await self.create_test_folder()
+        outside = os.path.join(self.tmp_dir, "outside_test_folder")
+        async with self.get_async_thrift_client() as client:
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            fault = "PrjfsDispatcherImpl::fileNotification"
+            # Hold the notifications until a file has taken the place of the
+            # folder.
+            with self.run_with_blocking_fault(fault, "test_folder.*"):
+                os.rename(self.get_path("test_folder"), outside)
+                self.wait_on_fault_hit(fault)
+                self.touch("test_folder")
+            await client.synchronizeWorkingCopy(
+                self.mount_path_bytes, SynchronizeWorkingCopyParams()
+            )
+            changes = await self.getChangesSinceV2(position=position)
+            self.assertIn(
+                buildSmallChange(Removed, Dtype.DIR, path=b"test_folder"),
+                changes.changes,
+            )
+            self.assertIn(
+                buildSmallChange(Added, Dtype.REGULAR, path=b"test_folder"),
+                changes.changes,
+            )
+            # FIXME: Nothing reports that the files and the folder that were
+            # under test_folder are gone, so this should also return Removed
+            # for them.
+            for expected in (
+                buildSmallChange(Removed, Dtype.REGULAR, path=b"test_folder/test_file"),
+                buildSmallChange(Removed, Dtype.DIR, path=b"test_folder/sub_folder"),
+                buildSmallChange(
+                    Removed, Dtype.REGULAR, path=b"test_folder/sub_folder/sub_file"
+                ),
+            ):
+                self.assertNotIn(expected, changes.changes)
+
+    async def move_test_folder_out_of_mount(self):
+        outside = os.path.join(self.tmp_dir, "outside_test_folder")
+        async with self.get_async_thrift_client() as client:
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            os.rename(self.get_path("test_folder"), outside)
+            await client.synchronizeWorkingCopy(
+                self.mount_path_bytes, SynchronizeWorkingCopyParams()
+            )
+            return await self.getChangesSinceV2(position=position)
+
+    async def test_move_folder_out_of_mount(self) -> None:
+        await self.create_test_folder()
+        changes = await self.move_test_folder_out_of_mount()
+        self.assert_test_folder_removed(changes)
+
+    async def test_move_folder_out_of_mount_after_restart(self) -> None:
+        await self.create_test_folder()
+        self.eden.restart()
+        async with self.get_async_thrift_client() as client:
+            # After a restart only the overlay has the contents of test_folder.
+            (root,) = await client.debugInodeStatus(
+                self.mount_path_bytes,
+                b"",
+                flags=DIS_ENABLE_FLAGS | DIS_NOT_RECURSIVE,
+                sync=SyncBehavior(),
+            )
+            (entry,) = [e for e in root.entries if e.name == b"test_folder"]
+            self.assertFalse(entry.loaded)
+        changes = await self.move_test_folder_out_of_mount()
+        self.assert_test_folder_removed(changes)
 
     # Renaming uncommitted folders with a file
     async def test_rename_folder_uncommitted_file(self):
         self.mkdir("test_folder")
         await self.repo_write_file("test_folder/test_file", "contents", add=True)
         async with self.get_async_thrift_client() as client:
+            # Wait for the notifications about test_file, so that none of them
+            # is handled after the rename.
+            await client.synchronizeWorkingCopy(
+                self.mount_path_bytes, SynchronizeWorkingCopyParams()
+            )
             position = await client.getCurrentJournalPosition(self.mount_path_bytes)
             self.rename("test_folder", "best_folder")
             position2 = await client.getCurrentJournalPosition(self.mount_path_bytes)
@@ -1983,6 +2166,38 @@ class ChangesTestWin(WindowsJournalTestBase):
                 ),
             ]
             self.assertTrue(self.check_changes(changes.changes, expected_changes))
+            # FIXME: Nothing reports that test_folder/test_file is gone, so
+            # this should also return Removed for it.
+            self.assertNotIn(
+                buildSmallChange(Removed, Dtype.REGULAR, path=b"test_folder/test_file"),
+                changes.changes,
+            )
+
+    # A committed folder can be renamed until a checkout rewrites it
+    async def test_rename_folder_after_commit(self):
+        self.mkdir("test_folder")
+        await self.repo_write_file("test_folder/test_file", "contents", add=True)
+        self.eden_repo.commit("commit 1")
+        async with self.get_async_thrift_client() as client:
+            await client.synchronizeWorkingCopy(
+                self.mount_path_bytes, SynchronizeWorkingCopyParams()
+            )
+            position = await client.getCurrentJournalPosition(self.mount_path_bytes)
+            self.rename("test_folder", "best_folder")
+            await client.synchronizeWorkingCopy(
+                self.mount_path_bytes, SynchronizeWorkingCopyParams()
+            )
+            changes = await self.getChangesSinceV2(position=position)
+            self.assertIn(
+                buildSmallChange(Removed, Dtype.DIR, path=b"test_folder"),
+                changes.changes,
+            )
+            # FIXME: Nothing reports that test_folder/test_file is gone, so
+            # this should also return Removed for it.
+            self.assertNotIn(
+                buildSmallChange(Removed, Dtype.REGULAR, path=b"test_folder/test_file"),
+                changes.changes,
+            )
 
     # Renaming folders that have been checked out is not allowed
     async def test_rename_folder_committed_file(self):

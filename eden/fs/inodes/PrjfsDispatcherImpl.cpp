@@ -7,6 +7,8 @@
 
 #ifdef _WIN32
 #include "eden/fs/inodes/PrjfsDispatcherImpl.h"
+#include <algorithm>
+#include <exception>
 #include <filesystem>
 
 #include <boost/filesystem/operations.hpp>
@@ -27,6 +29,7 @@
 #include "eden/fs/inodes/FileInode.h"
 #include "eden/fs/inodes/ServerState.h"
 #include "eden/fs/inodes/TreeInode.h"
+#include "eden/fs/journal/Journal.h"
 #include "eden/fs/store/ObjectFetchContext.h"
 #include "eden/fs/store/ObjectStore.h"
 #include "eden/fs/store/TreeLookupProcessor.h"
@@ -1173,6 +1176,54 @@ ImmediateFuture<folly::Unit> fileNotificationImpl(
       });
 }
 
+void runFileNotification(
+    EdenMount& mount,
+    RelativePath path,
+    std::chrono::steady_clock::time_point receivedAt,
+    folly::stop_watch<std::chrono::milliseconds> watch,
+    const ObjectFetchContextPtr& context,
+    bool dfatal_error = true) {
+  try {
+    auto fault = mount.getServerState()->getFaultInjector().checkAsync(
+        "PrjfsDispatcherImpl::fileNotification", path);
+
+    std::move(fault)
+        .thenValue(
+            [&mount, path = path.copy(), receivedAt, context = context.copy()](
+                auto&&) mutable {
+              return fileNotificationImpl(
+                  mount, std::move(path), receivedAt, context);
+            })
+        // Manually waiting for the future to make sure that a single
+        // notification is handled with no interleaving with other
+        // notifications.
+        .get();
+    mount.getStats()->addDuration(
+        &PrjfsStats::queuedFileNotification, watch.elapsed());
+  } catch (...) {
+    auto ew = folly::exception_wrapper{std::current_exception()};
+    if (ew.get_exception<QuietFault>()) {
+      XLOGF(ERR, "While handling notification on: {}: {}", path, ew);
+      return;
+    }
+
+    // These should in theory never happen, but they sometimes happen
+    // due to filesystem errors, antivirus scanning, etc. During
+    // test, these should be treated as fatal errors, so we don't let
+    // errors silently pass tests. In release builds, let's be less
+    // aggressive and just log.
+    mount.getServerState()->getEdenFsEventsLogger()->logEvent(
+        PrjFSFileNotificationFailure{
+            folly::exceptionStr(ew).toStdString(), path.asString()});
+    if (dfatal_error) {
+      XLOGF(DFATAL, "While handling notification on: {}: {}", path, ew);
+    } else {
+      XLOGF(ERR, "While handling notification on: {}: {}", path, ew);
+      throw;
+    }
+  }
+}
+
 /**
  * Matches EdenFS's view of a file/directory to its state on disk. This is
  * mostly used in response to notifications about file modifications from PrjFS.
@@ -1196,51 +1247,23 @@ ImmediateFuture<folly::Unit> fileNotification(
   // We need to make sure all the handling of the notification is done
   // non-immediately in the executor chosen by the caller thus creating a
   // not-ready ImmediateFuture to this effect.
-  return makeNotReadyImmediateFuture()
-      .thenValue([&mount, path, receivedAt, context = context.copy(), watch](
-                     auto&&) mutable {
-        auto fault = mount.getServerState()->getFaultInjector().checkAsync(
-            "PrjfsDispatcherImpl::fileNotification", path);
-
-        std::move(fault)
-            .thenValue([&mount,
-                        path = std::move(path),
-                        receivedAt,
-                        context = context.copy()](auto&&) {
-              return fileNotificationImpl(
-                  mount, std::move(path), receivedAt, context);
-            })
-            // Manually waiting for the future to make sure that a single
-            // notification is handled with no interleaving with other
-            // notifications.
-            .get();
-        mount.getStats()->addDuration(
-            &PrjfsStats::queuedFileNotification, watch.elapsed());
+  return makeNotReadyImmediateFuture().thenValue(
+      [&mount,
+       path = std::move(path),
+       receivedAt,
+       watch,
+       context = context.copy(),
+       dfatal_error](auto&&) mutable {
+        runFileNotification(
+            mount, std::move(path), receivedAt, watch, context, dfatal_error);
         return folly::unit;
-      })
-      .thenError(
-          [path, &mount, dfatal_error](const folly::exception_wrapper& ew) {
-            if (ew.get_exception<QuietFault>()) {
-              XLOGF(ERR, "While handling notification on: {}: {}", path, ew);
-              return folly::unit;
-            }
+      });
+}
 
-            // These should in theory never happen, but they sometimes happen
-            // due to filesystem errors, antivirus scanning, etc. During
-            // test, these should be treated as fatal errors, so we don't let
-            // errors silently pass tests. In release builds, let's be less
-            // aggressive and just log.
-            mount.getServerState()->getEdenFsEventsLogger()->logEvent(
-                PrjFSFileNotificationFailure{
-                    folly::exceptionStr(ew).toStdString(), path.asString()});
-            if (dfatal_error) {
-              XLOGF(DFATAL, "While handling notification on: {}: {}", path, ew);
-              return folly::unit;
-            } else {
-              XLOGF(ERR, "While handling notification on: {}: {}", path, ew);
-              ew.throw_exception();
-            }
-          });
+RelativePath normalizeJournalPath(RelativePath path) {
+  auto bytes = std::move(path).intoString();
+  std::replace(bytes.begin(), bytes.end(), '\\', '/');
+  return RelativePath{std::move(bytes)};
 }
 
 } // namespace
@@ -1275,6 +1298,32 @@ ImmediateFuture<folly::Unit> PrjfsDispatcherImpl::fileRenamed(
   return collectAllSafe(std::move(oldNotification), std::move(newNotification))
       .thenValue(
           [](std::tuple<folly::Unit, folly::Unit>&&) { return folly::unit; });
+}
+
+ImmediateFuture<folly::Unit> PrjfsDispatcherImpl::dirRenamed(
+    RelativePath oldPath,
+    RelativePath newPath,
+    const ObjectFetchContextPtr& context) {
+  auto receivedAt = std::chrono::steady_clock::now();
+  folly::stop_watch<std::chrono::milliseconds> watch;
+  return makeNotReadyImmediateFuture().thenValue([this,
+                                                  oldPath = std::move(oldPath),
+                                                  newPath = std::move(newPath),
+                                                  receivedAt,
+                                                  watch,
+                                                  context = context.copy()](
+                                                     auto&&) mutable {
+    if (!oldPath.empty()) {
+      runFileNotification(*mount_, oldPath.copy(), receivedAt, watch, context);
+    }
+    if (!newPath.empty()) {
+      runFileNotification(*mount_, newPath.copy(), receivedAt, watch, context);
+    }
+    mount_->getJournal().recordPrjfsDirectoryRename(
+        normalizeJournalPath(std::move(oldPath)),
+        normalizeJournalPath(std::move(newPath)));
+    return folly::unit;
+  });
 }
 
 ImmediateFuture<folly::Unit> PrjfsDispatcherImpl::preFileRename(

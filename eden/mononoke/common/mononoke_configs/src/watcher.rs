@@ -318,6 +318,17 @@ pub(crate) async fn unified_config_watcher(
                 continue;
             }
             (name, result, watcher) = next_or_pending(&mut per_repo_wait_futures) => {
+                if drop_repo_that_stopped_serving(
+                    &name,
+                    &config_source.tier,
+                    state.prev_manifest.as_deref(),
+                    &repo_handles,
+                    &repo_configs,
+                ) {
+                    prev_specs.remove(&name);
+                    notify_receivers(repo_configs.load_full(), &storage_configs, &update_receivers, false).await;
+                    continue;
+                }
                 handle_per_repo_fire(
                     name,
                     result,
@@ -450,7 +461,13 @@ async fn run_manifest_reload_pass(
         }
     };
 
-    match sync_repo_handles(&current_manifest, repo_handles, config_store, bootstrap) {
+    match sync_repo_handles(
+        &current_manifest,
+        tier,
+        repo_handles,
+        config_store,
+        bootstrap,
+    ) {
         Ok(new_watchers) => {
             // Register new watchers so per-repo changes propagate without a bulk reload.
             for (name, watcher) in new_watchers {
@@ -482,7 +499,7 @@ async fn run_manifest_reload_pass(
     let mut parsed_specs = HashMap::with_capacity(current_manifest.repos().len());
 
     // Scoped so the repo_handles read guard is dropped before any await below.
-    let merged = {
+    let (merged, handle_names) = {
         let handles = match repo_handles.read() {
             Ok(h) => h,
             Err(e) => {
@@ -583,16 +600,20 @@ async fn run_manifest_reload_pass(
             }
         }
         // from_arc_map rebuilds repos_by_id from the merged map.
-        RepoConfigs::from_arc_map(repos, common)
+        let handle_names: HashSet<String> = handles.keys().cloned().collect();
+        (RepoConfigs::from_arc_map(repos, common), handle_names)
     };
 
     // Commit only now: everything above can `return`.
     // rcu overlay, not a blind store: keep repos rcu-inserted by concurrent
-    // loads after the merge snapshot; non-members still drop.
+    // loads after the merge snapshot, and repos the manifest does not list
+    // whose handle sync_repo_handles kept, unchanged; other non-members drop.
     repo_configs.rcu(|current| {
         let mut repos = merged.repos.clone();
         for (name, entry) in current.repos.iter() {
-            if current_manifest.repo(name).is_some() && !repos.contains_key(name) {
+            if (current_manifest.repo(name).is_some() || handle_names.contains(name))
+                && !repos.contains_key(name)
+            {
                 repos.insert(name.clone(), entry.clone());
             }
         }
@@ -669,15 +690,15 @@ async fn handle_per_repo_fire(
 ) {
     // Handle removed concurrently by remove_repo_config_handle (which drops
     // the ConfigHandle, closing the watcher channel). Don't re-push.
-    let handle = match repo_handles.read() {
-        Ok(h) => h.get(&name).map(|subscription| subscription.handle.clone()),
+    let subscription = match repo_handles.read() {
+        Ok(h) => h.get(&name).cloned(),
         Err(e) => {
             error!("repo_handles lock poisoned dispatching per-repo update for {name}: {e:?}");
             STATS::per_repo_refresh_failure_count.add_value(1);
             return;
         }
     };
-    let Some(handle) = handle else {
+    let Some(subscription) = subscription else {
         debug!("Per-repo watcher fired for absent repo {name}, dropping");
         prev_specs.remove(&name);
         return;
@@ -691,7 +712,7 @@ async fn handle_per_repo_fire(
     // One snapshot of the repo's current handle gives the spec and its version,
     // at least as new as the fire. A fire from a handle the repo no longer reads
     // (its spec moved) can't bring back the old spec.
-    let (spec, version_info) = handle.get_with_version();
+    let (spec, version_info) = subscription.handle.get_with_version();
 
     // Skip spurious version bumps: identical RepoSpec content -> no parse/rebuild
     // (repo_factory::build re-preloads the commit graph). Raw compare.
@@ -721,10 +742,11 @@ async fn handle_per_repo_fire(
         per_repo_wait_futures.push(Box::pin(wait_one(name, watcher)));
         return;
     };
-    if manifest_for_storage.repo(&name).is_none() {
+    if !subscription.source.decided_by_spec() && manifest_for_storage.repo(&name).is_none() {
         // Subscribed from a newer manifest whose bulk pass hasn't committed, so
         // there is no entry to check the spec's repo id against. The bulk pass
-        // that commits it reloads the spec.
+        // that commits it reloads the spec. A repo found by name has no entry,
+        // and no bulk pass reloads it.
         debug!(
             "Per-repo watcher fired for {name}, which the applied manifest lacks; deferring to bulk reload"
         );
@@ -734,8 +756,12 @@ async fn handle_per_repo_fire(
 
     // Cheap Arc clone; repo_config consumes the original below.
     let applied_spec = spec.clone();
-    let new_config = match manifest_for_storage.repo_config(&name, Arc::unwrap_or_clone(spec), tier)
-    {
+    let new_config = match subscription.source.repo_config(
+        manifest_for_storage,
+        &name,
+        Arc::unwrap_or_clone(spec),
+        tier,
+    ) {
         Ok(c) => c,
         Err(e) => {
             error!("Per-repo config refresh failed: {e:?}");
@@ -766,6 +792,41 @@ async fn handle_per_repo_fire(
     per_repo_wait_futures.push(Box::pin(wait_one(name, watcher)));
 }
 
+/// Drops `name` when its source decides by its spec and the spec, or the
+/// knob for `name`, no longer lets this task on `tier` serve it, so a spec
+/// change takes it off this tier without waiting for a manifest change.
+/// Returns whether it dropped the repo.
+fn drop_repo_that_stopped_serving(
+    name: &str,
+    tier: &str,
+    manifest: Option<&ServiceManifest>,
+    repo_handles: &RepoHandles,
+    repo_configs: &Swappable<RepoConfigs>,
+) -> bool {
+    // A repo the manifest lists is the manifest pass's to replace or drop.
+    let Some(manifest) = manifest.filter(|manifest| manifest.repo(name).is_none()) else {
+        return false;
+    };
+    let Ok(mut handles) = repo_handles.write() else {
+        return false;
+    };
+    if handles
+        .get(name)
+        .is_none_or(|handle| !handle.source.decided_by_spec() || handle.keeps(name, manifest, tier))
+    {
+        return false;
+    }
+    handles.remove(name);
+    drop(handles);
+    info!("Spec of {name} no longer serves tier {tier}, dropping it");
+    repo_configs.rcu(|current| {
+        let mut next = (**current).clone();
+        next.remove_repo(name);
+        next
+    });
+    true
+}
+
 /// Adds preload handles for new non-deep-sharded entries; removes handles
 /// whose source no longer keeps the repo; and moves a handle whose entry names a
 /// new spec path (see [`move_repo_handles`]). The add/remove filters are
@@ -781,6 +842,7 @@ async fn handle_per_repo_fire(
 /// dataloss is observable in production via the warn log.
 pub(crate) fn sync_repo_handles(
     manifest: &ServiceManifest,
+    tier: &str,
     repo_handles: &RepoHandles,
     config_store: &ConfigStore,
     bootstrap: bool,
@@ -792,7 +854,10 @@ pub(crate) fn sync_repo_handles(
             .read()
             .map_err(|e| anyhow!("repo_handles lock poisoned: {e}"))?;
         let current_repos: HashSet<String> = handles.keys().cloned().collect();
-        (current_repos, compute_handles_to_remove(&handles, manifest))
+        (
+            current_repos,
+            compute_handles_to_remove(&handles, manifest, tier),
+        )
     };
 
     let new_handles: Vec<_> = manifest
@@ -941,16 +1006,17 @@ pub(crate) fn move_repo_handles(
     Ok(moved)
 }
 
-/// Names of the `handles` whose source no longer keeps the repo under
-/// `manifest`. Pure helper extracted to make the diff testable without a
-/// `ConfigStore`.
+/// Names of the `handles` whose source no longer keeps the repo on `tier`
+/// under `manifest`. Pure helper extracted to make the diff testable without
+/// a `ConfigStore`.
 fn compute_handles_to_remove(
     handles: &HashMap<String, RepoSpecHandle>,
     manifest: &ServiceManifest,
+    tier: &str,
 ) -> Vec<String> {
     handles
         .iter()
-        .filter(|(name, handle)| !handle.keeps(name, manifest))
+        .filter(|(name, handle)| !handle.keeps(name, manifest, tier))
         .map(|(name, _)| name.clone())
         .collect()
 }

@@ -130,7 +130,7 @@ effect on the next start.
 
 ```sh
 monolode saplingrc REPO      # writes client/<repo>.saplingrc, prints its path
-monolode clone REPO [DIR]    # Sapling for --hg repos, git clone for --git repos
+monolode clone REPO DIR [-- ARGS]   # Sapling for --hg repos, git clone for --git repos
 monolode scsc log --repo REPO -B main   # scsc with SCS address + cert env set
 eval "$(monolode env)"       # SLAPI/SCS/GIT/LFS/LAND_SERVICE ports + scsc env
 monolode admin ...           # mononoke_admin with the local deployment's config flags
@@ -140,13 +140,37 @@ monolode port SERVICE        # the port SERVICE is bound to
 monolode debug scs bookmark-wait -R REPO -B BOOKMARK [--expect COMMIT]
 ```
 
+Arguments after `--` go to the client or tool untouched: `monolode clone
+REPO DIR -- --mirror` passes `--mirror` to `git clone`, and `monolode
+scsc -- --json lookup ...` gives `--json` to scsc rather than Monolode.
+Without `--`, a tool's arguments still reach it once its first argument
+is not one of Monolode's own options.
+
 The generated Sapling config keeps clients off the legacy wire
 protocol, with the settings production clients get as it is retired,
 and a `monolode clone` includes the file, so regenerating it reaches
-existing clones. A git clone keeps the certificate settings in its own
-config. `monolode env` sets the `THRIFT_TLS_*` variables production
+existing clones. Clones name the repo `monolode:<repo>` (git:
+`monolode:<repo>.git`), and the generated configs map that to the
+server's current port, so clones keep working when a restart has to
+pick a new port. A git clone includes `client/gitconfig`, which holds
+the certificates too. `monolode env` sets the `THRIFT_TLS_*` variables production
 Sapling also reads, so evaluate it in a subshell rather than your
 working shell.
+
+`client/saplingrc` holds the same Sapling settings without a repo's path
+or name. A config that includes it (`%include`) can clone any repo of the
+deployment with `sl clone monolode:<repo>`, or `sl clone mono:<repo>` as
+Mononoke's integration tests do, and as it is rewritten at each start,
+those clones follow a port change too.
+
+Commit cloud works between clones of a repo (`sl cloud join`, then
+`sl cloud sync`): the generated Sapling config accepts the local server,
+`acls.json` lets the test client identities use every workspace
+(`init --no-commit-cloud-allow-list` leaves that out), and the repo
+config sends no commit cloud notifications to production. Integration
+tests use the local server's commit cloud only when they opt in with
+`commitcloud.servicetype=edenapi`; the test runner's default config
+keeps commit cloud inside `$TESTTMP`, and automatic backup is off.
 
 `admin` and `testtool` run at `--log-level WARN` unless the arguments
 pass `--log-level` or `--debug`. `debug scs bookmark-wait` polls SCS until the

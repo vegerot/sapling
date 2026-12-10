@@ -237,30 +237,42 @@ class ObjectStore : public IObjectStore,
       const ObjectFetchContextPtr& context) const;
 
   /**
-   * Get aux data about a tree.
+   * Get the `wanted` metadata of a tree: from its id (see
+   * EmbeddedMetadata.h), then from the in-memory cache, then from the backing
+   * store, which is asked for the fields that are still missing.
    *
-   * This returns an ImmediateFuture object that will produce optional
-   * TreeMetadata when it is ready.  Nullopt is returned when TreeMetadata is
-   * missing from all sources (including the BackingStore). This may return
-   * other exceptions when TreeMetadata is available but other errors occurred.
+   * A field that the backing store does not have is left empty: unlike a
+   * blob's, a tree's metadata cannot be computed from its contents.
    */
-  ImmediateFuture<std::optional<TreeMetadata>> getTreeMetadata(
+  ImmediateFuture<TreeMetadata> getTreeMetadata(
       const ObjectId& id,
+      MetadataFields wanted,
       const ObjectFetchContextPtr& context) const;
 
-  folly::coro::now_task<std::optional<TreeMetadata>> co_getTreeMetadata(
+  folly::coro::now_task<TreeMetadata> co_getTreeMetadata(
       const ObjectId& id,
+      MetadataFields wanted,
       const ObjectFetchContextPtr& context) const;
 
   /**
-   * Get aux data about a Tree from EdenFS's in memory TreeMetadata cache.
+   * Sync peek of the TreeMetadata in-memory cache.
    *
-   * This returns an ImmediateFuture object that will produce the TreeMetadata
-   * when it is ready.  It may result in a std::domain_error if the specified
-   * tree does not exist, or possibly other exceptions on error.
+   * Returns the entry when it has every `wanted` field, and std::nullopt
+   * otherwise.
    */
   std::optional<TreeMetadata> getTreeMetadataFromInMemoryCache(
       const ObjectId& id,
+      MetadataFields wanted,
+      const ObjectFetchContextPtr& context) const;
+
+  /**
+   * The `wanted` metadata of a tree when it is at hand: from its id, and
+   * from the in-memory cache for the fields that the id does not carry. Does
+   * no I/O, and returns std::nullopt when a wanted field is in neither.
+   */
+  std::optional<TreeMetadata> peekTreeMetadata(
+      const ObjectId& id,
+      MetadataFields wanted,
       const ObjectFetchContextPtr& context) const;
 
   folly::coro::now_task<std::optional<Hash32>> co_getTreeDigestHash(
@@ -313,40 +325,50 @@ class ObjectStore : public IObjectStore,
       const ObjectFetchContextPtr& fetchContext) const override;
 
   /**
-   * Get aux data about a Blob.
+   * Get metadata about a Blob.
    *
-   * This returns an ImmediateFuture object that will produce the BlobMetadata
-   * when it is ready.  It may result in a std::domain_error if the specified
-   * blob does not exist, or possibly other exceptions on error.
+   * The result has all of the `wanted` fields, and may have more: from the
+   * blob's id (see EmbeddedMetadata.h), then from the in-memory cache, then
+   * from the backing store, which is asked for the fields that are still
+   * missing, and what the backing store does not have from the contents of
+   * the blob. Ask only for the fields that are used, so that no blob is
+   * fetched and hashed for a field that is not.
+   *
+   * It may result in a std::domain_error if the specified blob does not
+   * exist, or possibly other exceptions on error.
    */
   ImmediateFuture<BlobMetadata> getBlobMetadata(
       const ObjectId& id,
-      const ObjectFetchContextPtr& context,
-      bool blake3Needed = false) const;
+      MetadataFields wanted,
+      const ObjectFetchContextPtr& context) const;
 
   folly::coro::now_task<BlobMetadata> co_getBlobMetadata(
       const ObjectId& id,
-      const ObjectFetchContextPtr& context,
-      bool blake3Needed = false) const;
+      MetadataFields wanted,
+      const ObjectFetchContextPtr& context) const;
 
   /**
    * Sync peek of the BlobMetadata in-memory cache.
    *
-   * Reads the cache directly. On a satisfying hit, registers didFetch +
-   * updateProcessFetch on `context` and returns the value. On bail
-   * (cache miss, or blake3-missing when blake3Required=true) returns
-   * nullopt with zero side effects, so a subsequent caller invoking
-   * getBlobMetadata() records the fetch exactly once.
-   *
-   * blake3Required=false matches the historical behavior used by the
-   * async getBlobMetadata / co_getBlobMetadata fast paths. blake3Required=true
-   * is used by sync peek callers that need to bail when the cached entry
-   * lacks a blake3 hash.
+   * Reads the cache directly. On a hit that has all of the `wanted` fields,
+   * registers didFetch + updateProcessFetch on `context` and returns the
+   * value. Otherwise returns nullopt with zero side effects, so a subsequent
+   * caller invoking getBlobMetadata() records the fetch exactly once.
    */
   std::optional<BlobMetadata> getBlobMetadataFromInMemoryCache(
       const ObjectId& id,
-      const ObjectFetchContextPtr& context,
-      bool blake3Required = false) const;
+      MetadataFields wanted,
+      const ObjectFetchContextPtr& context) const;
+
+  /**
+   * The `wanted` metadata of a blob when it is at hand: from its id, and
+   * from the in-memory cache for the fields that the id does not carry. Does
+   * no I/O, and returns std::nullopt when a wanted field is in neither.
+   */
+  std::optional<BlobMetadata> peekBlobMetadata(
+      const ObjectId& id,
+      MetadataFields wanted,
+      const ObjectFetchContextPtr& context) const;
 
   /**
    * Returns the size of the contents of the blob with the given ID.
@@ -533,8 +555,10 @@ class ObjectStore : public IObjectStore,
       const BackingStore::GetTreeResult& treeResult) const;
   bool bypassInMemoryTreeCaches(const ObjectFetchContext& context) const;
 
-  folly::coro::now_task<BackingStore::GetTreeAuxResult> co_getTreeMetadataImpl(
+  folly::coro::now_task<BackingStore::GetTreeMetadataResult>
+  co_getTreeMetadataImpl(
       const ObjectId& id,
+      MetadataFields wanted,
       const ObjectFetchContextPtr& context,
       folly::stop_watch<std::chrono::milliseconds> watch) const;
 
@@ -545,11 +569,6 @@ class ObjectStore : public IObjectStore,
   folly::coro::now_task<BackingStore::GetBlobResult> co_getBlobImpl(
       const ObjectId& id,
       const ObjectFetchContextPtr& context) const;
-
-  folly::coro::now_task<BackingStore::GetBlobAuxResult> getBlobMetadataImpl(
-      const ObjectId& id,
-      const ObjectFetchContextPtr& context,
-      folly::stop_watch<std::chrono::milliseconds> watch) const;
 
   /**
    * During status and checkout, it's common to look up the SHA-1 for a given

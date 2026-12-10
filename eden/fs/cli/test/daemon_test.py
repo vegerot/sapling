@@ -33,6 +33,20 @@ def _leave_privileges_alone(
     return cmd, env
 
 
+# The stderr of `systemctl` when the user manager closes the D-Bus connection
+# before the job ends.
+_BUS_DISCONNECT_STDERR = (
+    "D-Bus connection terminated while waiting for jobs.\n"
+    "Failed to wait for response: Connection reset by peer\n"
+)
+
+# The stderr of `systemctl --user` when the user manager does not accept
+# connections on its private socket.
+_CONNECT_FAILURE_STDERR = (
+    "Failed to connect to user scope bus via local transport: Connection refused\n"
+)
+
+
 def _write_stale_args_file(state_dir: Path) -> Path:
     args_file = state_dir / daemon.daemon_util.DAEMON_ARGS_FILENAME
     args_file.write_text('{"cmd": ["/previous/edenfs"], "env": {}}')
@@ -402,6 +416,146 @@ class EdenFSSystemdEnvironmentTest(unittest.TestCase):
             text=True,
             env=control_environment,
         )
+
+    def test_systemctl_start_waits_again_after_bus_disconnect(self) -> None:
+        disconnected = MagicMock(returncode=1, stderr=_BUS_DISCONNECT_STDERR)
+        started = MagicMock(returncode=0, stderr="")
+
+        rc, run, _, instance = self._systemctl_start_or_reload([disconnected, started])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertEqual(
+                call.args[0], ["systemctl", "--user", "start", "edenfs@test"]
+            )
+        self.assertEqual(instance.log_sample.call_args.kwargs["retry"], 1)
+
+    def test_systemctl_start_does_not_run_again_after_job_failure(self) -> None:
+        failed = MagicMock(returncode=1, stderr="Job for edenfs@test failed.\n")
+
+        rc, run, sleep, instance = self._systemctl_start_or_reload([failed])
+
+        self.assertEqual(rc, 1)
+        run.assert_called_once()
+        sleep.assert_not_called()
+        self.assertEqual(instance.log_sample.call_args.kwargs["retry"], 0)
+
+    def test_systemctl_start_does_not_wait_after_first_connect_failure(self) -> None:
+        not_connected = MagicMock(returncode=1, stderr=_CONNECT_FAILURE_STDERR)
+
+        rc, run, sleep, instance = self._systemctl_start_or_reload([not_connected])
+
+        self.assertEqual(rc, 1)
+        run.assert_called_once()
+        sleep.assert_not_called()
+        self.assertEqual(instance.log_sample.call_args.kwargs["retry"], 0)
+
+    def test_systemctl_start_stops_after_two_retries(self) -> None:
+        disconnected = MagicMock(returncode=1, stderr=_BUS_DISCONNECT_STDERR)
+
+        rc, run, sleep, instance = self._systemctl_start_or_reload([disconnected] * 3)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(run.call_count, 3)
+        sleep.assert_not_called()
+        self.assertEqual(instance.log_sample.call_args.kwargs["retry"], 2)
+
+    def test_systemctl_reload_does_not_run_again_after_bus_disconnect(self) -> None:
+        disconnected = MagicMock(returncode=1, stderr=_BUS_DISCONNECT_STDERR)
+
+        rc, run, _, instance = self._systemctl_start_or_reload(
+            [disconnected], takeover=True
+        )
+
+        self.assertEqual(rc, 1)
+        run.assert_called_once()
+        self.assertEqual(
+            run.call_args.args[0], ["systemctl", "--user", "reload", "edenfs@test"]
+        )
+        self.assertNotIn("retry", instance.log_sample.call_args.kwargs)
+
+    def test_systemctl_start_waits_for_manager_after_bus_disconnect(self) -> None:
+        disconnected = MagicMock(returncode=1, stderr=_BUS_DISCONNECT_STDERR)
+        not_connected = MagicMock(returncode=1, stderr=_CONNECT_FAILURE_STDERR)
+        started = MagicMock(returncode=0, stderr="")
+
+        rc, run, sleep, instance = self._systemctl_start_or_reload(
+            [disconnected, not_connected, started]
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(run.call_count, 3)
+        sleep.assert_called_once_with(1.0)
+        self.assertEqual(instance.log_sample.call_args.kwargs["retry"], 1)
+
+    def test_systemctl_start_waits_for_manager_after_second_bus_disconnect(
+        self,
+    ) -> None:
+        disconnected = MagicMock(returncode=1, stderr=_BUS_DISCONNECT_STDERR)
+        not_connected = MagicMock(returncode=1, stderr=_CONNECT_FAILURE_STDERR)
+        started = MagicMock(returncode=0, stderr="")
+
+        rc, run, sleep, instance = self._systemctl_start_or_reload(
+            [disconnected, disconnected, not_connected, started],
+            run_seconds=[0.0, 60.0],
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(run.call_count, 4)
+        sleep.assert_called_once_with(1.0)
+        self.assertEqual(instance.log_sample.call_args.kwargs["retry"], 2)
+
+    def test_systemctl_start_stops_waiting_for_manager_at_deadline(self) -> None:
+        disconnected = MagicMock(returncode=1, stderr=_BUS_DISCONNECT_STDERR)
+        not_connected = MagicMock(returncode=1, stderr=_CONNECT_FAILURE_STDERR)
+        started = MagicMock(returncode=0, stderr="")
+
+        rc, run, sleep, instance = self._systemctl_start_or_reload(
+            [disconnected] + [not_connected] * 31 + [started],
+            run_seconds=[60.0],
+        )
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(run.call_count, 32)
+        self.assertEqual(sleep.call_count, 30)
+        self.assertEqual(instance.log_sample.call_args.kwargs["retry"], 1)
+
+    def _systemctl_start_or_reload(
+        self,
+        results: List[MagicMock],
+        run_seconds: Optional[List[float]] = None,
+        takeover: bool = False,
+    ) -> Tuple[int, MagicMock, MagicMock, MagicMock]:
+        """Run `_systemctl_start_or_reload` with `results` as the outputs of
+        `systemctl`. Each `time.sleep` call moves a fake `time.monotonic`
+        clock forward. Each `systemctl` call moves the clock forward by its
+        item in `run_seconds`, or by 0 s when it has no item. Return the exit
+        code, the mocks of `subprocess.run` and `time.sleep`, and the mock
+        instance."""
+        instance: MagicMock = MagicMock(spec=EdenInstance)
+        clock = [0.0]
+        remaining_results = iter(results)
+        remaining_seconds = iter(run_seconds or [])
+
+        def fake_run(*args: object, **kwargs: object) -> MagicMock:
+            clock[0] += next(remaining_seconds, 0.0)
+            return next(remaining_results)
+
+        def fake_sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            instance.state_dir = Path(temp_dir)
+            with (
+                patch.object(daemon, "_get_systemd_unit", return_value="edenfs@test"),
+                patch.object(daemon, "_is_systemd_unit_active", return_value=True),
+                patch.object(daemon.subprocess, "run", side_effect=fake_run) as run,
+                patch.object(daemon.time, "sleep", side_effect=fake_sleep) as sleep,
+                patch.object(daemon.time, "monotonic", side_effect=lambda: clock[0]),
+            ):
+                rc = daemon._systemctl_start_or_reload(instance, {}, takeover)
+        return rc, run, sleep, instance
 
     def _start_edenfs_service(
         self,

@@ -2799,12 +2799,14 @@ bool isPathIncluded(
     const std::vector<std::string>& includedSuffixes,
     const std::vector<std::string>& excludedSuffixes,
     const RelativePath& path,
-    dtype_t type) {
+    dtype_t type,
+    CaseSensitivity caseSensitivity = CaseSensitivity::Sensitive) {
   if (!includedRoots.empty()) {
     bool included = false;
     // test to see if path matches includedRoots - include the path
     for (const auto& includedRoot : includedRoots) {
-      if (includedRoot == path || includedRoot.isParentDirOf(path)) {
+      if (isPathPieceEqual(includedRoot, path, caseSensitivity) ||
+          includedRoot.isParentDirOf(path, caseSensitivity)) {
         included = true;
         break;
       }
@@ -2837,7 +2839,8 @@ bool isPathIncluded(
   if (!excludedRoots.empty()) {
     // test to see if path matches excludedRoots - exclude the path
     for (const auto& excludedRoot : excludedRoots) {
-      if (excludedRoot == path || excludedRoot.isParentDirOf(path)) {
+      if (isPathPieceEqual(excludedRoot, path, caseSensitivity) ||
+          excludedRoot.isParentDirOf(path, caseSensitivity)) {
         return false;
       }
     }
@@ -2859,22 +2862,23 @@ ScopeMove classifyScopeMove(
     RelativePathPiece from,
     RelativePathPiece to,
     RelativePathPiece root,
-    const std::vector<RelativePath>& includedRoots) {
+    const std::vector<RelativePath>& includedRoots,
+    CaseSensitivity caseSensitivity) {
   const auto movesWatchedDir = [&](RelativePathPiece dir) {
     return !dir.empty() &&
-        ((!root.empty() && dir == root) ||
+        ((!root.empty() && isPathPieceEqual(dir, root, caseSensitivity)) ||
          std::any_of(
              includedRoots.begin(),
              includedRoots.end(),
              [&](const RelativePath& includedRoot) {
-               return dir.isParentDirOf(includedRoot);
+               return dir.isParentDirOf(includedRoot, caseSensitivity);
              }));
   };
   if (!movesWatchedDir(from) && !movesWatchedDir(to)) {
     return ScopeMove::None;
   }
   const auto isUnderRoot = [&](RelativePathPiece dir) {
-    return !dir.empty() && root.isParentDirOf(dir);
+    return !dir.empty() && root.isParentDirOf(dir, caseSensitivity);
   };
   return isUnderRoot(from) && isUnderRoot(to) ? ScopeMove::WithinRoot
                                               : ScopeMove::Lost;
@@ -2992,6 +2996,7 @@ void EdenServiceHandler::sync_changesSinceV2(
 
     // excludedRoots takes precedence, so a directory rename only matters to
     // the included roots that are not excluded.
+    const auto caseSensitivity = mount.getCheckoutConfig()->getCaseSensitive();
     std::vector<RelativePath> watchedRoots;
     std::copy_if(
         includedAndExcludedRoots.first.begin(),
@@ -3004,12 +3009,13 @@ void EdenServiceHandler::sync_changesSinceV2(
               {},
               {},
               includedRoot,
-              dtype_t::Dir);
+              dtype_t::Dir,
+              caseSensitivity);
         });
 
     bool lostDirectoryRename = false;
     const auto relativeToRoot = [root](RelativePathPiece path) {
-      return root.empty() ? path : path.substr(root.view().size() + 1);
+      return path.substr(root.view().size() + 1);
     };
     const auto isTruncated = mountHandle.getJournal().forEachDelta(
         *fromPosition.sequenceNumber() + 1,
@@ -3033,9 +3039,15 @@ void EdenServiceHandler::sync_changesSinceV2(
             toSequence = current.sequenceID;
           }
 
-          if (current.type == dtype_t::Dir && current.isPath2Valid) {
+          // A caller without root keeps what the path filters below report.
+          if (!root.empty() && current.type == dtype_t::Dir &&
+              (current.isPath2Valid || current.isPrjfsDirectoryRename)) {
             switch (classifyScopeMove(
-                current.path1, current.path2, root, watchedRoots)) {
+                current.path1,
+                current.path2,
+                root,
+                watchedRoots,
+                caseSensitivity)) {
               case ScopeMove::Lost:
                 lostDirectoryRename = true;
                 return false;
@@ -3071,6 +3083,11 @@ void EdenServiceHandler::sync_changesSinceV2(
               case ScopeMove::None:
                 break;
             }
+          }
+          if (current.isPrjfsDirectoryRename) {
+            // The deltas ProjFS journals for the old and new paths already
+            // report this rename.
+            return true;
           }
 
           // Check if it's a notifications state event.
@@ -5364,7 +5381,8 @@ EdenServiceHandler::semifuture_debugGetBlobMetadata(
   std::vector<ImmediateFuture<BlobMetadataWithOrigin>> blobFutures;
 
   if (originFlags.contains(FROMWHERE_MEMORY_CACHE)) {
-    auto auxData = store->getBlobMetadataFromInMemoryCache(id, fetchContext);
+    auto auxData = store->getBlobMetadataFromInMemoryCache(
+        id, METADATA_SIZE | METADATA_SHA1, fetchContext);
     blobFutures.emplace_back(transformToBlobMetadataFromOrigin(
         edenMount, id, auxData, DataFetchOrigin::MEMORY_CACHE));
   }
@@ -5395,7 +5413,7 @@ EdenServiceHandler::semifuture_debugGetBlobMetadata(
                 [](std::shared_ptr<SaplingBackingStore> backingStore,
                    SlOid oid,
                    ObjectFetchContextPtr context)
-                    -> folly::coro::Task<BackingStore::GetBlobAuxResult> {
+                    -> folly::coro::Task<SaplingBackingStore::BlobAuxResult> {
                   co_return co_await backingStore->co_getBlobMetadataEnqueue(
                       oid, context);
                 },
@@ -5403,21 +5421,22 @@ EdenServiceHandler::semifuture_debugGetBlobMetadata(
                 std::move(slOid),
                 fetchContext.copy())
                 .semi()}
-            .thenValue([edenMount, id](BackingStore::GetBlobAuxResult result) {
-              return transformToBlobMetadataFromOrigin(
-                  edenMount,
-                  id,
-                  std::move(result.blobAux),
-                  DataFetchOrigin::REMOTE_BACKING_STORE);
-            }));
+            .thenValue(
+                [edenMount, id](SaplingBackingStore::BlobAuxResult result) {
+                  return transformToBlobMetadataFromOrigin(
+                      edenMount,
+                      id,
+                      std::move(result.blobAux),
+                      DataFetchOrigin::REMOTE_BACKING_STORE);
+                }));
   }
   if (originFlags.contains(FROMWHERE_ANYWHERE)) {
-    blobFutures.emplace_back(store->getBlobMetadata(id, fetchContext)
-                                 .thenTry([edenMount, id](auto&& auxData) {
-                                   return transformToBlobMetadataFromOrigin(
-                                       std::move(auxData),
-                                       DataFetchOrigin::ANYWHERE);
-                                 }));
+    blobFutures.emplace_back(
+        store->getBlobMetadata(id, METADATA_SIZE | METADATA_SHA1, fetchContext)
+            .thenTry([edenMount, id](auto&& auxData) {
+              return transformToBlobMetadataFromOrigin(
+                  std::move(auxData), DataFetchOrigin::ANYWHERE);
+            }));
   }
 
   return wrapImmediateFuture(

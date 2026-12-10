@@ -62,7 +62,7 @@ import {TypedEventEmitter} from 'shared/TypedEventEmitter';
 import {ejeca, simplifyEjecaError} from 'shared/ejeca';
 import {exists} from 'shared/fs';
 import {removeLeadingPathSep} from 'shared/pathUtils';
-import {isHexHash, notEmpty, nullthrows, pathsAreIdentical, randomId} from 'shared/utils';
+import {isHexHash, notEmpty, pathsAreIdentical, randomId} from 'shared/utils';
 import {Internal} from './Internal';
 import {OperationQueue} from './OperationQueue';
 import {PageFocusTracker} from './PageFocusTracker';
@@ -302,6 +302,7 @@ export class Repository {
           );
         } else if (operation.runner === CommandRunner.Conf) {
           const {args: normalizedArgs} = this.normalizeOperationArgs(ctx, operation);
+          assertAllowedRunnerSubcommand(operation.runner, normalizedArgs);
           if (this.codeReviewProvider?.runConfCommand == null) {
             return Promise.reject(
               Error('CodeReviewProvider does not support running conf commands'),
@@ -319,6 +320,7 @@ export class Repository {
         } else if (operation.runner === CommandRunner.InternalArcanist) {
           // TODO: support stdin
           const {args: normalizedArgs} = this.normalizeOperationArgs(ctx, operation);
+          assertAllowedRunnerSubcommand(operation.runner, normalizedArgs);
           if (Internal.runArcanistCommand == null) {
             return Promise.reject(Error('InternalArcanist runner is not supported'));
           }
@@ -700,8 +702,6 @@ export class Repository {
     ctx: RepositoryContext,
     operation: RunnableOperation,
   ): {args: Array<string>; stdin?: string | undefined} {
-    const {cwd} = ctx;
-    const repoRoot = nullthrows(this.info.repoRoot);
     let stdin = operation.stdin;
     const args = [];
     for (const arg of operation.args) {
@@ -714,7 +714,7 @@ export class Repository {
             args.push('--config', `${arg.key}=${arg.value}`);
             continue;
           case 'repo-relative-file':
-            args.push(path.normalize(path.relative(cwd, path.join(repoRoot, arg.path))));
+            args.push(exactRepoPathPattern(arg.path));
             continue;
           case 'repo-relative-file-list':
             // pass long lists of files as stdin via fileset patterns
@@ -723,9 +723,7 @@ export class Repository {
             if (stdin != null) {
               throw new Error('stdin already set when using repo-relative-file-list');
             }
-            stdin = arg.paths
-              .map(p => path.normalize(path.relative(cwd, path.join(repoRoot, p))))
-              .join('\0');
+            stdin = arg.paths.map(exactRepoPathPattern).join('\0');
             continue;
           case 'exact-revset':
             if (arg.revset.startsWith('-')) {
@@ -1006,6 +1004,9 @@ export class Repository {
   }
 
   refreshWorktreeInfo = serializeAsyncCall(async () => {
+    if (Internal.worktreesEnabled !== true) {
+      return;
+    }
     try {
       const ctx = this.initialConnectionContext;
       const [sharedRoot, worktrees] = await Promise.all([findSharedRoot(ctx), listWorktrees(ctx)]);
@@ -2024,6 +2025,34 @@ export function isIllegalOperationFlag(arg: string): boolean {
     return name.length > 2 && ILLEGAL_LONG_FLAGS.some(flag => flag.startsWith(name));
   }
   return /^-[a-zA-Z]*R/.test(arg);
+}
+
+/**
+ * A `path:` pattern matches exactly this repo-root-relative file. A bare file name is
+ * not safe to pass: `sl` parses one starting with `-` as a flag (a file named
+ * `--config=hooks.pre-add=<cmd>` would run `<cmd>`), and one like `glob:**` as a pattern.
+ */
+function exactRepoPathPattern(repoRelativePath: string): string {
+  return `path:${repoRelativePath}`;
+}
+
+/**
+ * The subcommands a client may run through a runner other than Sapling.
+ * These runners start a different program, so the Sapling argument checks say nothing
+ * about what its other subcommands do. Add a subcommand here when an operation needs it.
+ * The code review provider checks the arguments of its own runner.
+ */
+const ALLOWED_RUNNER_SUBCOMMANDS: Partial<Record<CommandRunner, ReadonlyArray<string>>> = {
+  [CommandRunner.InternalArcanist]: ['pull'],
+  [CommandRunner.Conf]: ['submit'],
+};
+
+/** Throws unless `args` starts with a subcommand the runner may run for a client. */
+export function assertAllowedRunnerSubcommand(runner: CommandRunner, args: ReadonlyArray<string>) {
+  const subcommand = args[0];
+  if (!ALLOWED_RUNNER_SUBCOMMANDS[runner]?.includes(subcommand)) {
+    throw new Error(`${runner} subcommand '${subcommand}' is not allowed`);
+  }
 }
 
 /**

@@ -29,6 +29,23 @@ cpp_unittest(
 )
 
 cpp_unittest(
+    name = "eden_init_test",
+    srcs = ["EdenInitTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "fbsource//third-party/fmt:fmt",
+        "fbsource//third-party/googletest:gtest",
+        "fbsource//xplat/folly/testing:test_util",
+        "//eden/common/utils:file_utils",
+        "//eden/common/utils:path",
+        "//eden/common/utils:user_info",
+        "//eden/fs/config:config",
+        "//eden/fs/service:init",
+    ],
+    external_deps = ["gflags"],
+)
+
+cpp_unittest(
     name = "startup_status_subscriber_test",
     srcs = ["StartupStatusSubscriberTest.cpp"],
     network_access = network_access_utils.none(),
@@ -64,7 +81,7 @@ cpp_unittest(
         "fbsource//xplat/folly/io/async:async_base",
         "fbsource//xplat/folly/io/async:event_base_manager",
         "fbsource//xplat/folly/logging:logging",
-        "fbsource//xplat/folly/logging/test:test_handler",
+        "fbsource//xplat/folly/logging/testing:test_handler",
         "//eden/fs/service:server",
         "//eden/fs/testharness:test_server",
         "//thrift/lib/cpp2:server",

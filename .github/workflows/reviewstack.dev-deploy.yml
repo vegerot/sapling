@@ -16,7 +16,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '24'
       - name: Install Yarn
         run: npm install -g yarn
       - name: Grant Access
@@ -46,5 +46,5 @@ jobs:
         if: ${{ github.ref == 'refs/heads/main' }}
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_branch: reviewstack.dev-prod
+          publish_branch: release/reviewstack.dev-prod
           publish_dir: ./eden/contrib/reviewstack.dev/build

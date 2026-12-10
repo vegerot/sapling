@@ -1563,70 +1563,76 @@ void TreeInode::loadChildInode(
     const ObjectFetchContextPtr& context) {
   std::optional<PathComponent> inodeName;
   auto future = Future<unique_ptr<InodeBase>>::makeEmpty();
-  // Set when the entry no longer refers to the requested inode. The load is
+  // Set when the name no longer refers to the requested inode. The load is
   // failed after the contents lock is released, since failing it runs the
   // continuations of everyone waiting for the inode.
-  folly::exception_wrapper nameReused;
+  folly::exception_wrapper stale;
+  // An NFS client holding a handle to the old inode expects ESTALE, as
+  // InodeMap::lookupInode reports for an inode it no longer knows. Windows
+  // has neither NFS nor ESTALE.
+  const auto staleLookup = [this](PathComponentPiece child) {
+#ifdef _WIN32
+    const int staleErrno = ENOENT;
+#else
+    const int staleErrno =
+        getMount()->throwEstaleIfInodeIsMissing() ? ESTALE : ENOENT;
+#endif
+    return folly::make_exception_wrapper<InodeError>(
+        staleErrno, inodePtrFromThis(), child);
+  };
   {
     auto contents = lockContentsRead();
     auto iter = contents->entries.find(name);
     if (iter == contents->entries.end()) {
-      auto bug = EDEN_BUG_EXCEPTION()
-          << "InodeMap requested to load inode " << number
-          << ", but there is no entry named \"" << name << "\" in "
-          << getNodeId();
-      getInodeMap()->inodeLoadFailed(number, bug);
-      return;
-    }
-
-    inodeName = copyCanonicalInodeName(iter);
-    name = inodeName->piece();
-    auto& entry = iter->second;
-    if (entry.getInodeNumber() != number) {
       // Removing an unloaded child leaves its InodeMap entry in place for the
-      // FS references still held on it, so by the time the InodeMap asks for
-      // the inode by name, the name can belong to a new inode. Loading that
-      // one here would complete the load of an inode the InodeMap never
-      // started.
+      // FS references still held on it, so the InodeMap can ask for an inode
+      // by a name that is gone.
       XLOGF(
           DBG3,
-          "InodeMap requested to load inode {} ({} in {}), but that name now refers to inode {}",
+          "InodeMap requested to load inode {} ({} in {}), but that name is gone",
           number,
           name,
-          getNodeId(),
-          entry.getInodeNumber());
-      // An NFS client holding a handle to the old inode expects ESTALE, as
-      // InodeMap::lookupInode reports for an inode it no longer knows.
-      // Windows has neither NFS nor ESTALE.
-#ifdef _WIN32
-      const int reusedErrno = ENOENT;
-#else
-      const int reusedErrno =
-          getMount()->throwEstaleIfInodeIsMissing() ? ESTALE : ENOENT;
-#endif
-      nameReused = folly::make_exception_wrapper<InodeError>(
-          reusedErrno, inodePtrFromThis(), name);
-    } else if (entry.getInode() != nullptr) {
-      // InodeMap makes sure to only try loading each inode once, so this
-      // entry should not already be loaded.
-      auto bug = EDEN_BUG_EXCEPTION()
-          << "InodeMap requested to load inode " << number << "(" << name
-          << " in " << getNodeId() << "), which is already loaded";
-      // Call inodeLoadFailed().  (Arguably we could call inodeLoadComplete()
-      // if the existing inode has the same number as the one we were requested
-      // to load.  However, it seems more conservative to just treat this as
-      // failed and fail pending promises waiting on this inode.  This may
-      // cause problems for anyone trying to access this child inode in the
-      // future, but at least it shouldn't damage the InodeMap data structures
-      // any further.)
-      getInodeMap()->inodeLoadFailed(number, bug);
-      return;
+          getNodeId());
+      stale = staleLookup(name);
     } else {
-      future = startLoadingInodeNoThrow(entry, name, context, false);
+      inodeName = copyCanonicalInodeName(iter);
+      name = inodeName->piece();
+      auto& entry = iter->second;
+      if (entry.getInodeNumber() != number) {
+        // The name of a removed unloaded child can also belong to a new inode
+        // by the time the InodeMap asks for the old one. Loading the new one
+        // here would complete the load of an inode the InodeMap never
+        // started.
+        XLOGF(
+            DBG3,
+            "InodeMap requested to load inode {} ({} in {}), but that name now refers to inode {}",
+            number,
+            name,
+            getNodeId(),
+            entry.getInodeNumber());
+        stale = staleLookup(name);
+      } else if (entry.getInode() != nullptr) {
+        // InodeMap makes sure to only try loading each inode once, so this
+        // entry should not already be loaded.
+        auto bug = EDEN_BUG_EXCEPTION()
+            << "InodeMap requested to load inode " << number << "(" << name
+            << " in " << getNodeId() << "), which is already loaded";
+        // Call inodeLoadFailed().  (Arguably we could call inodeLoadComplete()
+        // if the existing inode has the same number as the one we were
+        // requested to load.  However, it seems more conservative to just
+        // treat this as failed and fail pending promises waiting on this
+        // inode.  This may cause problems for anyone trying to access this
+        // child inode in the future, but at least it shouldn't damage the
+        // InodeMap data structures any further.)
+        getInodeMap()->inodeLoadFailed(number, bug);
+        return;
+      } else {
+        future = startLoadingInodeNoThrow(entry, name, context, false);
+      }
     }
   }
-  if (nameReused) {
-    getInodeMap()->inodeLoadFailed(number, nameReused, /*logAsError=*/false);
+  if (stale) {
+    getInodeMap()->inodeLoadFailed(number, stale, /*logAsError=*/false);
     return;
   }
   registerInodeLoadComplete(future, name, number);
@@ -2510,44 +2516,44 @@ ImmediateFuture<std::optional<uint64_t>> TreeInode::getDigestSize(
   return ImmediateFuture<std::optional<uint64_t>>{std::nullopt};
 }
 
-ImmediateFuture<std::optional<TreeMetadata>> TreeInode::getTreeMetadata(
+ImmediateFuture<TreeMetadata> TreeInode::getTreeMetadata(
+    MetadataFields wanted,
     const ObjectFetchContextPtr& fetchContext) {
   if (isRestricted()) [[unlikely]] {
-    return std::optional<TreeMetadata>(std::nullopt);
+    return TreeMetadata{};
   }
   logAccess(*fetchContext);
   auto state = lockContentsRead();
 
   if (!state->isMaterialized()) {
     // If a tree is not materialized, it should have aux data.
-    return getObjectStore()
-        .getTreeMetadata(state->treeId.value(), fetchContext)
-        .thenValue([](std::optional<TreeMetadata>&& treeAux) {
-          return std::move(treeAux);
-        });
+    return getObjectStore().getTreeMetadata(
+        state->treeId.value(), wanted, fetchContext);
   }
-  return ImmediateFuture<std::optional<TreeMetadata>>{std::nullopt};
+  return TreeMetadata{};
 }
 
-folly::coro::now_task<std::optional<TreeMetadata>>
-TreeInode::co_getTreeMetadata(const ObjectFetchContextPtr& fetchContext) {
+folly::coro::now_task<TreeMetadata> TreeInode::co_getTreeMetadata(
+    MetadataFields wanted,
+    const ObjectFetchContextPtr& fetchContext) {
   // Mirrors getTreeMetadata() — restricted directories must not expose
   // aux data, and materialized trees do not have backing-store aux data
   // available.
   if (isRestricted()) [[unlikely]] {
-    co_return std::nullopt;
+    co_return TreeMetadata{};
   }
   logAccess(*fetchContext);
   ObjectId treeId;
   {
     auto state = lockContentsRead();
     if (state->isMaterialized()) {
-      co_return std::nullopt;
+      co_return TreeMetadata{};
     }
     // If a tree is not materialized, it should have aux data.
     treeId = state->treeId.value();
   }
-  co_return co_await getObjectStore().co_getTreeMetadata(treeId, fetchContext);
+  co_return co_await getObjectStore().co_getTreeMetadata(
+      treeId, wanted, fetchContext);
 }
 
 FileInodePtr TreeInode::symlink(
@@ -5761,14 +5767,12 @@ PathComponent getInodeName(CheckoutContext* ctx, const InodePtr& inode) {
 
 struct TreeInode::RestrictionTransitionPrep {
   // Tri-state result. On Abort, the caller returns
-  // CheckoutActionResult{InvalidationRequired::No, hadConflicts} (the helper
-  // may have already called ctx->addError). On Proceed, `currentName` is set
-  // and the caller must call finalizeRestrictionTransition.
+  // CheckoutActionResult{InvalidationRequired::No}. On Proceed, `currentName`
+  // is set and the caller must call finalizeRestrictionTransition.
   enum class State { NoChange, Proceed, Abort };
   State state{State::Abort};
   std::optional<PathComponent> currentName;
   bool oldRestricted{false};
-  bool hadConflicts{false};
 };
 
 struct TreeInode::DirectoryRemovalResult {
@@ -5932,22 +5936,12 @@ TreeInode::RestrictionTransitionPrep TreeInode::prepareRestrictionTransition(
 
   prep.currentName = getInodeName(ctx, treeInode);
   if (!ctx->isDryRun()) {
-    auto contents = getContentsUnchecked().wlock();
+    auto contents = getContentsUnchecked().rlock();
     auto it = contents->entries.find(prep.currentName->piece());
     if (it == contents->entries.end() ||
         it->second.getInode() != treeInode.get() ||
         it->second.isRestricted() != oldRestricted) {
       prep.state = RestrictionTransitionPrep::State::Abort;
-      return prep;
-    }
-
-    auto invalidateResult = invalidateChannelEntryCache(
-        *contents, prep.currentName->piece(), treeInode->getNodeId());
-    if (invalidateResult.hasException()) {
-      ctx->addError(
-          this, prep.currentName->piece(), invalidateResult.exception());
-      prep.state = RestrictionTransitionPrep::State::Abort;
-      prep.hadConflicts = true;
       return prep;
     }
   }
@@ -5967,16 +5961,26 @@ CheckoutActionResult TreeInode::finalizeRestrictionTransition(
     return CheckoutActionResult{InvalidationRequired::No, result.hadConflicts};
   }
 
-  treeInode->setRestricted(newRestricted);
-  auto newAclRootState = treeInode->aclRootState();
-
   auto contents = getContentsUnchecked().wlock();
   auto it = contents->entries.find(currentName);
   if (it == contents->entries.end() ||
       it->second.getInode() != treeInode.get()) {
     return CheckoutActionResult{InvalidationRequired::No, result.hadConflicts};
   }
-  it->second.setAclRootState(newAclRootState);
+
+  // Invalidate after the contents are checked out: PrjFS cannot drop a
+  // directory that still has files on disk, and a reader could cache the old
+  // state again. The contents lock blocks lookups until the state is set.
+  auto invalidateResult = invalidateChannelEntryCache(
+      *contents, currentName, treeInode->getNodeId());
+  if (invalidateResult.hasException()) {
+    ctx->addError(this, currentName, invalidateResult.exception());
+    return CheckoutActionResult{
+        InvalidationRequired::No, /*hadConflicts=*/true};
+  }
+
+  treeInode->setRestricted(newRestricted);
+  it->second.setAclRootState(treeInode->aclRootState());
   return CheckoutActionResult{InvalidationRequired::Yes, result.hadConflicts};
 }
 
@@ -6169,8 +6173,7 @@ folly::coro::now_task<CheckoutActionResult> TreeInode::co_checkoutUpdateEntry(
             InvalidationRequired::No, result.hadConflicts};
       }
       if (prep.state == PrepState::Abort) {
-        co_return CheckoutActionResult{
-            InvalidationRequired::No, prep.hadConflicts};
+        co_return CheckoutActionResult{InvalidationRequired::No};
       }
 
       auto currentName = std::move(*prep.currentName);

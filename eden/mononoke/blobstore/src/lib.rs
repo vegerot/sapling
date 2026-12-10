@@ -446,6 +446,21 @@ pub trait KeyedBlobstore: fmt::Display + fmt::Debug + Send + Sync {
     /// Similar to unlink(2), this removes a key, resulting in content being removed if its the last key pointing to it.
     /// An error is returned if the key does not exist
     async fn unlink<'a>(&'a self, ctx: &'a CoreContext, key: &'a str) -> Result<()>;
+
+    /// Associate `value` with `key`, replacing any value already stored under it, and log the
+    /// replacement, as `PutBehaviour::OverwriteAndLog` does, whatever the blobstore's put
+    /// behaviour. Only for a caller that knows `value` is the right value for `key`. Blobstores
+    /// that cannot replace a stored value fail.
+    async fn put_overwriting<'a>(
+        &'a self,
+        _ctx: &'a CoreContext,
+        key: String,
+        _value: BlobstoreBytes,
+    ) -> Result<()> {
+        Err(Error::msg(format!(
+            "{self} cannot replace the value stored under {key}"
+        )))
+    }
 }
 
 /// Mononoke binaries will not overwrite existing blobstore keys by default
@@ -526,6 +541,36 @@ trait_set! {
     /// A trait alias that represents blobstores that can be enumerated,
     /// updated and have their keys unlinked.
     pub trait BlobstoreEnumerableWithUnlink = BlobstoreKeySource + Blobstore;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobExpiry {
+    AtUnixSeconds(i64),
+    Never,
+}
+
+#[async_trait]
+#[auto_impl(Arc, Box)]
+pub trait BlobstoreWithExpiry: Blobstore {
+    async fn put_with_expiry<'a>(
+        &'a self,
+        ctx: &'a CoreContext,
+        key: String,
+        value: BlobstoreBytes,
+        put_behaviour: Option<PutBehaviour>,
+        expiry: BlobExpiry,
+    ) -> Result<OverwriteStatus>;
+
+    async fn set_expiry<'a>(
+        &'a self,
+        ctx: &'a CoreContext,
+        key: &'a str,
+        expiry: BlobExpiry,
+    ) -> Result<()>;
+}
+
+trait_set! {
+    pub trait BlobstoreEnumerableWithExpiry = BlobstoreKeySource + BlobstoreWithExpiry;
 }
 
 /// Range of keys.  The range is inclusive (both start and end key are

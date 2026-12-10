@@ -533,6 +533,13 @@ pub enum CommitIdentityScheme {
     UNKNOWN,
 }
 
+/// The config the derived-data `types` form generates for new commits. Config
+/// names starting with `_` are Mononoke's own.
+pub const DERIVED_DATA_DEFAULT_CONFIG: &str = "_default";
+
+/// The config the derived-data `types` form generates for derivation on request.
+pub const DERIVED_DATA_AVAILABLE_CONFIG: &str = "_available";
+
 /// Config for derived data
 #[derive(Eq, Clone, Default, Debug, PartialEq)]
 pub struct DerivedDataConfig {
@@ -560,6 +567,10 @@ pub struct DerivedDataConfig {
     /// Derived data types the warm bookmarks cache must not wait on.
     pub wbc_excluded_types: HashSet<DerivableType>,
 
+    /// For a spec that sets both forms, the read sets its `types` give, which
+    /// `types_form` uses.
+    pub types_form_reads: Option<TypesFormReads>,
+
     /// Repo-level pipeline configuration.
     pub pipeline_config: Option<DerivationPipelineConfig>,
 
@@ -567,7 +578,32 @@ pub struct DerivedDataConfig {
     pub shadow_pipeline_config: Option<DerivationPipelineConfig>,
 }
 
+/// The read sets a spec's `types` give beside the configs they generate.
+#[derive(Eq, Clone, Default, Debug, PartialEq)]
+pub struct TypesFormReads {
+    /// Types read where they exist, without being derived for reads.
+    pub extra_types_available_for_read: HashSet<DerivableType>,
+    /// Types the warm bookmarks cache must not wait on.
+    pub wbc_excluded_types: HashSet<DerivableType>,
+}
+
 impl DerivedDataConfig {
+    /// For a spec that sets both forms, the config it would have if it set
+    /// only `types`, which the repo uses once
+    /// `scm/mononoke:derived_data_migration_configs` is on for it: `_default`
+    /// is enabled and the read sets are those of `types`. The named configs stay,
+    /// so requests that name one still find it. `None` for a spec with one form.
+    pub fn types_form(&self) -> Option<DerivedDataConfig> {
+        let reads = self.types_form_reads.clone()?;
+        Some(DerivedDataConfig {
+            enabled_config_name: DERIVED_DATA_DEFAULT_CONFIG.to_owned(),
+            extra_types_available_for_read: reads.extra_types_available_for_read,
+            wbc_excluded_types: reads.wbc_excluded_types,
+            types_form_reads: None,
+            ..self.clone()
+        })
+    }
+
     /// Returns whether the named derived data type is enabled.
     pub fn is_enabled(&self, derivable_type: DerivableType) -> bool {
         if let Some(config) = self.available_configs.get(&self.enabled_config_name) {
@@ -847,6 +883,99 @@ pub struct InferredCopyFromConfig {
     /// List of file extensions to skip when doing partial content matching
     /// e.g. {".obj", ".bin"}
     pub partial_match_skip_file_extensions: BTreeSet<String>,
+}
+
+/// The settings of git delta manifests v2 that a regeneration leaves unset.
+pub const DEFAULT_GIT_DELTA_MANIFEST_V2_CONFIG: GitDeltaManifestV2Config =
+    GitDeltaManifestV2Config {
+        max_inlined_object_size: 2_000,
+        max_inlined_delta_size: 2_000,
+        delta_chunk_size: 1_000_000,
+    };
+
+/// The settings of git delta manifests v3 that a regeneration leaves unset.
+pub const DEFAULT_GIT_DELTA_MANIFEST_V3_CONFIG: GitDeltaManifestV3Config =
+    GitDeltaManifestV3Config {
+        max_inlined_object_size: 100_000,
+        max_inlined_delta_size: 100_000,
+        delta_chunk_size: 1_000_000,
+        entry_chunk_size: 1_000_000,
+    };
+
+/// The settings of inferred copy-from that a regeneration leaves unset.
+pub fn default_inferred_copy_from_config() -> InferredCopyFromConfig {
+    InferredCopyFromConfig {
+        dir_level_for_basename_lookup: 1,
+        basename_match_max_candidates: 10_000,
+        partial_match_max_file_size: 4 * 1024 * 1024,
+        max_num_changed_files: 6_000,
+        partial_match_skip_file_extensions: BTreeSet::new(),
+    }
+}
+
+/// What one regeneration's config decides about its data: its type's
+/// settings, with Mononoke's defaults for what it leaves unset.
+#[derive(Eq, Clone, Debug, Default, PartialEq)]
+pub struct RegenerationSettings {
+    /// The settings of its type.
+    pub type_settings: TypeSettings,
+}
+
+/// The settings of one derived data type.
+#[derive(Eq, Clone, Debug, Default, PartialEq)]
+pub enum TypeSettings {
+    /// The type has no settings.
+    #[default]
+    None,
+    /// Blame v2.
+    BlameV2 {
+        /// Files larger than this get no blame. Default:
+        /// `blame::DEFAULT_BLAME_FILESIZE_LIMIT`.
+        filesize_limit: Option<u64>,
+    },
+    /// Blame v3.
+    BlameV3 {
+        /// As for blame v2.
+        filesize_limit: Option<u64>,
+    },
+    /// Hg changesets.
+    HgChangesets {
+        /// Whether the committer is saved in the commit extras.
+        set_committer_extra: bool,
+    },
+    /// Git delta manifests v2.
+    GitDeltaManifestV2(GitDeltaManifestV2Config),
+    /// Git delta manifests v3.
+    GitDeltaManifestV3(GitDeltaManifestV3Config),
+    /// Inferred copy-from.
+    InferredCopyFrom(InferredCopyFromConfig),
+}
+
+impl RegenerationSettings {
+    /// Sets in `config` what this regeneration decides.
+    pub fn apply(&self, config: &mut DerivedDataTypesConfig) {
+        match &self.type_settings {
+            TypeSettings::None => {}
+            TypeSettings::BlameV2 { filesize_limit } => {
+                config.blame_v2_filesize_limit = *filesize_limit
+            }
+            TypeSettings::BlameV3 { filesize_limit } => {
+                config.blame_v3_filesize_limit = *filesize_limit
+            }
+            TypeSettings::HgChangesets {
+                set_committer_extra,
+            } => config.hg_set_committer_extra = *set_committer_extra,
+            TypeSettings::GitDeltaManifestV2(format) => {
+                config.git_delta_manifest_v2_config = Some(*format)
+            }
+            TypeSettings::GitDeltaManifestV3(format) => {
+                config.git_delta_manifest_v3_config = Some(*format)
+            }
+            TypeSettings::InferredCopyFrom(format) => {
+                config.inferred_copy_from_config = Some(format.clone())
+            }
+        }
+    }
 }
 
 /// Config for remote derivation
@@ -3334,5 +3463,73 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    // What it tests: a spec that sets both forms, seen as if it set only
+    // `types`.
+    // Expected: `_default` is enabled, so the enabled checks agree with its
+    // manager; the named configs stay for requests that name them, but the
+    // read sets are those of `types`; a spec with one form has no such view.
+    #[mononoke::test]
+    fn test_types_form() {
+        let types = |types: &[DerivableType]| DerivedDataTypesConfig {
+            types: types.iter().copied().collect(),
+            ..Default::default()
+        };
+        let config = DerivedDataConfig {
+            enabled_config_name: "default".to_owned(),
+            available_configs: HashMap::from([
+                ("default".to_owned(), types(&[DerivableType::Unodes])),
+                (
+                    DERIVED_DATA_DEFAULT_CONFIG.to_owned(),
+                    types(&[DerivableType::Unodes, DerivableType::SkeletonManifests]),
+                ),
+                ("_available".to_owned(), types(&[DerivableType::Unodes])),
+            ]),
+            extra_types_available_for_read: HashSet::from([DerivableType::Fsnodes]),
+            types_form_reads: Some(TypesFormReads {
+                extra_types_available_for_read: HashSet::from([DerivableType::InferredCopyFrom]),
+                wbc_excluded_types: HashSet::from([DerivableType::GitDeltaManifestsV3]),
+            }),
+            ..Default::default()
+        };
+        assert!(!config.is_enabled(DerivableType::SkeletonManifests));
+
+        let types_form = config
+            .types_form()
+            .expect("a spec that sets both forms has a types form");
+        assert_eq!(types_form.enabled_config_name, DERIVED_DATA_DEFAULT_CONFIG);
+        assert!(
+            types_form.is_enabled(DerivableType::SkeletonManifests),
+            "the enabled checks follow `_default`"
+        );
+        assert!(
+            types_form.available_configs.contains_key("default"),
+            "requests that name a named config still find it"
+        );
+        assert_eq!(
+            types_form.extra_types_available_for_read,
+            HashSet::from([DerivableType::InferredCopyFrom]),
+            "the read sets are those of `types`"
+        );
+        assert_eq!(
+            types_form.wbc_excluded_types,
+            HashSet::from([DerivableType::GitDeltaManifestsV3])
+        );
+        assert_eq!(
+            types_form.types_form(),
+            None,
+            "a types-only spec has one form"
+        );
+
+        let named_only = DerivedDataConfig {
+            enabled_config_name: "default".to_owned(),
+            available_configs: HashMap::from([(
+                "default".to_owned(),
+                types(&[DerivableType::Unodes]),
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(named_only.types_form(), None);
     }
 }

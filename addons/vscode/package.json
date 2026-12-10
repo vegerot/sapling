@@ -2,7 +2,7 @@
   "name": "sapling-scm",
   "displayName": "Sapling SCM",
   "description": "Sapling: A Scalable, User-Friendly Source Control System",
-  "version": "0.1.71",
+  "version": "0.1.73",
   "publisher": "meta",
   "license": "MIT",
   "engines": {
@@ -19,10 +19,6 @@
   ],
   "extensionKind": [
     "workspace"
-  ],
-  "enabledApiProposals": [
-    "contribMultiDiffEditorMenus",
-    "editorInsets"
   ],
   "galleryBanner": {
     "color": "#2e8555",
@@ -355,6 +351,22 @@
         {
           "command": "sapling.isl.focus",
           "when": "config.sapling.isl.showInSidebar"
+        },
+        {
+          "command": "sapling.worktree.switch",
+          "when": "sapling:worktreesEnabled"
+        },
+        {
+          "command": "sapling.worktree.add",
+          "when": "sapling:worktreesEnabled"
+        },
+        {
+          "command": "sapling.worktree.remove",
+          "when": "sapling:worktreesEnabled"
+        },
+        {
+          "command": "sapling.worktree.rename",
+          "when": "sapling:worktreesEnabled"
         }
       ],
       "scm/resourceState/context": [
@@ -374,13 +386,6 @@
           "command": "sapling.open-isl",
           "group": "navigation",
           "when": "scmProvider == sapling"
-        }
-      ],
-      "multiDiffEditor/resource/title": [
-        {
-          "command": "sapling.open-multi-diff-file-head",
-          "group": "navigation@1",
-          "when": "resourceScheme == sapling-comparison-committed"
         }
       ]
     }

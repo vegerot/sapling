@@ -67,7 +67,56 @@ def setup_monolode(t: TestTmp):
         if value := os.environ.get(name):
             t.setenv(name, value)
     # Tests create their deployment as $TESTTMP/deployment.
-    t.setenv("MONOLODE_DIR", str(t.path / "deployment"))
+    deployment = t.path / "deployment"
+    t.setenv("MONOLODE_DIR", str(deployment))
+    runner_env = dict(os.environ)
+
+    def stop_services() -> None:
+        # Servers outlive the `monolode start` that spawned them.
+        if not (deployment / "monolode.json").exists():
+            return
+        result = subprocess.run(
+            [monolode, "stop"],
+            env={**runner_env, "MONOLODE_DIR": str(deployment)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "monolode stop failed, so the test's servers may still be running:\n"
+                + result.stdout.decode(errors="replace")
+            )
+
+    t.atexit(stop_services)
+    # Plain `sl clone mono:<repo>` reaches the deployment's SLAPI server, and
+    # clones follow a port change: `monolode start` rewrites this file, and
+    # Sapling skips the include until the first start writes it.
+    client_config_include = f"%include {deployment / 'client' / 'saplingrc'}\n"
+    with open(t.getenv("HGRCPATH"), "a") as f:
+        f.write(client_config_include)
+    # A hermetic git client: no system or user config from the host, and a
+    # fixed identity and date, so git hashes are the same everywhere.
+    git_config = {
+        "init.defaultBranch": "main",
+        "transfer.bundleURI": "false",
+        "protocol.file.allow": "always",
+    }
+    git_env = {
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": str(t.path / ".gitconfig"),
+        "GIT_CONFIG_COUNT": str(len(git_config)),
+        "GIT_AUTHOR_NAME": "mononoke",
+        "GIT_AUTHOR_EMAIL": "mononoke@mononoke",
+        "GIT_AUTHOR_DATE": "01/01/0000 00:00 +0000",
+        "GIT_COMMITTER_NAME": "mononoke",
+        "GIT_COMMITTER_EMAIL": "mononoke@mononoke",
+        "GIT_COMMITTER_DATE": "01/01/0000 00:00 +0000",
+    }
+    for i, (key, value) in enumerate(git_config.items()):
+        git_env[f"GIT_CONFIG_KEY_{i}"] = key
+        git_env[f"GIT_CONFIG_VALUE_{i}"] = value
+    for name, value in git_env.items():
+        t.setenv(name, value)
 
     def run(
         subcommand: List[str],
@@ -82,8 +131,11 @@ def setup_monolode(t: TestTmp):
         # runner's, so monolode can still find sl and git.
         procenv["PATH"] = os.pathsep.join([procenv.get("PATH", ""), runner_path])
         merged = stderr is stdout
+        # For a tool, `--` hands the rest to it untouched, so a tool option
+        # never reaches Monolode's own parser.
+        dashes = ["--"] if subcommand[0] in ("admin", "testtool", "scsc") else []
         proc = subprocess.run(
-            [monolode, *subcommand, *args],
+            [monolode, subcommand[0], *dashes, *subcommand[1:], *args],
             input=stdin.read(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merged else subprocess.PIPE,
@@ -120,7 +172,53 @@ def setup_monolode(t: TestTmp):
                 env.setenv(m.group(1), m.group(2))
         return code
 
-    for command in [scsc, testtool, admin, testtool_drawdag]:
+    def monolode_newserver(
+        args: List[str], stdin: BinaryIO, stdout: BinaryIO, stderr: BinaryIO, env: Env
+    ) -> int:
+        """`newserver` on Monolode: the first call creates the deployment,
+        starts SLAPI and writes the client config; every call creates the
+        named repo."""
+        [reponame] = args
+        deployment = env.getenv("MONOLODE_DIR")
+        quiet = BufIO.devnull()
+        steps = [["create-repo", reponame, "--hg"]]
+        first = not os.path.exists(os.path.join(deployment, "monolode.json"))
+        if first:
+            steps = [["init", deployment], *steps, ["start", "slapi"]]
+        for step in steps:
+            code, _ = run(step, [], BufIO.devnull(), quiet, stderr, env)
+            if code != 0:
+                return code
+        if not first:
+            return 0
+        code, out = run(["port", "slapi"], [], BufIO.devnull(), quiet, stderr, env)
+        if code != 0:
+            return code
+        port = out.decode().strip()
+        # As wait_for_mononoke does for a server the shell library started.
+        env.setenv("MONONOKE_SOCKET", port)
+        # `newserver` tests configure clients as the shell library does,
+        # without the deployment's client config.
+        hgrc = env.getenv("HGRCPATH")
+        with env.fs.open(hgrc, "rb") as f:
+            config = f.read()
+        with env.fs.open(hgrc, "wb") as f:
+            f.write(config.replace(client_config_include.encode(), b""))
+        if (code := setup_common_hg_configs(env.fs, env)) != 0:
+            return code
+        with env.fs.open(env.getenv("HGRCPATH"), "a") as f:
+            f.write(
+                f"""
+[schemes]
+mono=mononoke://localhost:{port}/{{1}}
+test=mononoke://localhost:{port}/{{1}}
+[edenapi]
+url=https://localhost:{port}/edenapi/
+""".encode()
+            )
+        return 0
+
+    for command in [scsc, testtool, admin, testtool_drawdag, monolode_newserver]:
         t.command(command)
 
 
@@ -864,6 +962,95 @@ def setup_acls(stderr: BinaryIO, fs: ShellFS, env: Env) -> int:
     return 0
 
 
+def _append_named_derived_data_configs(
+    append_config, derived_data_types, env: Env
+) -> None:
+    append_config(
+        """
+[derived_data_config]
+enabled_config_name = "default"
+scuba_table = "file://{}/derived_data_scuba.json"
+""".format(env.getenv("TESTTMP"))
+    )
+
+    enabled_derived_data = json.dumps(derived_data_types)
+    append_config(
+        f"""
+[derived_data_config.available_configs.default]
+types = {enabled_derived_data}
+git_delta_manifest_version = 3
+git_delta_manifest_v2_config.max_inlined_object_size = 20
+git_delta_manifest_v2_config.max_inlined_delta_size = 20
+git_delta_manifest_v2_config.delta_chunk_size = 1000
+git_delta_manifest_v3_config.max_inlined_object_size = 20
+git_delta_manifest_v3_config.max_inlined_delta_size = 20
+git_delta_manifest_v3_config.delta_chunk_size = 1000
+git_delta_manifest_v3_config.entry_chunk_size = 1000
+xdb_mapping_shard_ids.history_manifests = 0
+xdb_mapping_shard_ids.blame_v3 = 0
+xdb_mapping_shard_ids.fastlog_v2 = 0
+"""
+    )
+
+    if other_derived_data := env.getenv("OTHER_DERIVED_DATA"):
+        other_derived_data = json.dumps(other_derived_data.split())
+        append_config(
+            f"""
+[derived_data_config.available_configs.other]
+types = {other_derived_data}
+"""
+        )
+
+    if env.getenv("BLAME_VERSION"):
+        blame_version = env.getenv("BLAME_VERSION")
+        append_config(f"blame_version = {blame_version}")
+
+    if env.getenv("HG_SET_COMMITTER_EXTRA"):
+        append_config("hg_set_committer_extra = true")
+
+
+def _append_derived_data_states(append_config, derived_data_types, env: Env) -> None:
+    """The derived data config as regenerations: each enabled type's r1 is
+    ENABLED (with both git delta manifest versions, readers use v3), and each
+    type of OTHER_DERIVED_DATA BACKFILL."""
+    append_config(
+        f"""
+[derived_data_config]
+scuba_table = "file://{env.getenv("TESTTMP")}/derived_data_scuba.json"
+"""
+    )
+    enabled, backfill = 8, 1
+    states = {derived_data_type: enabled for derived_data_type in derived_data_types}
+    for derived_data_type in (env.getenv("OTHER_DERIVED_DATA") or "").split():
+        states.setdefault(derived_data_type, backfill)
+    # The settings the named configs give, on each type's r1.
+    settings = {
+        "git_delta_manifests_v2": [
+            "git_delta_manifest_v2_config.max_inlined_object_size = 20",
+            "git_delta_manifest_v2_config.max_inlined_delta_size = 20",
+            "git_delta_manifest_v2_config.delta_chunk_size = 1000",
+        ],
+        "git_delta_manifests_v3": [
+            "git_delta_manifest_v3_config.max_inlined_object_size = 20",
+            "git_delta_manifest_v3_config.max_inlined_delta_size = 20",
+            "git_delta_manifest_v3_config.delta_chunk_size = 1000",
+            "git_delta_manifest_v3_config.entry_chunk_size = 1000",
+        ],
+    }
+    if env.getenv("HG_SET_COMMITTER_EXTRA"):
+        settings["hgchangesets"] = ["hg_changesets_config.set_committer_extra = true"]
+    for derived_data_type in sorted(states):
+        lines = [
+            f"[derived_data_config.types.{derived_data_type}]",
+            f"regenerations.r1.state = {states[derived_data_type]}",
+        ]
+        lines.extend(
+            f"regenerations.r1.{setting}"
+            for setting in settings.get(derived_data_type, [])
+        )
+        append_config("\n".join(lines))
+
+
 # `RawShardedService` in repos.thrift, by name.
 RAW_SHARDED_SERVICES = {
     "EDEN_API": 1,
@@ -1199,48 +1386,10 @@ rollout_percentage={lfs_rollout_percentage}
     if (rv := write_infinitepush_config([reponame], stderr, fs, env)) != 0:
         return rv
 
-    append_config(
-        """
-[derived_data_config]
-enabled_config_name = "default"
-scuba_table = "file://{}/derived_data_scuba.json"
-""".format(env.getenv("TESTTMP"))
-    )
-
-    enabled_derived_data = json.dumps(derived_data_types)
-    append_config(
-        f"""
-[derived_data_config.available_configs.default]
-types = {enabled_derived_data}
-git_delta_manifest_version = 3
-git_delta_manifest_v2_config.max_inlined_object_size = 20
-git_delta_manifest_v2_config.max_inlined_delta_size = 20
-git_delta_manifest_v2_config.delta_chunk_size = 1000
-git_delta_manifest_v3_config.max_inlined_object_size = 20
-git_delta_manifest_v3_config.max_inlined_delta_size = 20
-git_delta_manifest_v3_config.delta_chunk_size = 1000
-git_delta_manifest_v3_config.entry_chunk_size = 1000
-xdb_mapping_shard_ids.history_manifests = 0
-xdb_mapping_shard_ids.blame_v3 = 0
-xdb_mapping_shard_ids.fastlog_v2 = 0
-"""
-    )
-
-    if other_derived_data := env.getenv("OTHER_DERIVED_DATA"):
-        other_derived_data = json.dumps(other_derived_data.split())
-        append_config(
-            f"""
-[derived_data_config.available_configs.other]
-types = {other_derived_data}
-"""
-        )
-
-    if env.getenv("BLAME_VERSION"):
-        blame_version = env.getenv("BLAME_VERSION")
-        append_config(f"blame_version = {blame_version}")
-
-    if env.getenv("HG_SET_COMMITTER_EXTRA"):
-        append_config("hg_set_committer_extra = true")
+    if env.getenv("DERIVED_DATA_STATES"):
+        _append_derived_data_states(append_config, derived_data_types, env)
+    else:
+        _append_named_derived_data_configs(append_config, derived_data_types, env)
 
     if env.getenv("BACKUP_FROM"):
         backup_from = env.getenv("BACKUP_FROM")

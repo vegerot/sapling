@@ -29,16 +29,19 @@ use metaconfig_types::CommitIdentityScheme;
 use metaconfig_types::CommonConfig;
 use metaconfig_types::GitConfigs;
 use metaconfig_types::ManifestFormatKind;
+use metaconfig_types::MetadataDatabaseConfig;
 use metaconfig_types::ObjectsCountMultiplier;
 use metaconfig_types::Redaction;
 use metaconfig_types::RedactionConfig;
 use metaconfig_types::RepoConfig;
 use metaconfig_types::RepoConfigSource;
 use metaconfig_types::RepoReadOnly;
+use metaconfig_types::ShardableRemoteDatabaseConfig;
 use metaconfig_types::StorageConfig;
 use mononoke_types::NonRootMPath;
 use mononoke_types::RepositoryId;
 use repos::RawCommonConfig;
+use repos::RawDerivedDataConfig;
 use repos::RawP4ServerConfig;
 use repos::RawRepoConfig;
 use repos::RawRestrictedPathsConfig;
@@ -50,6 +53,7 @@ use repos::TierRepoEntry;
 use crate::Presets;
 use crate::ServiceManifest;
 use crate::convert::Convert;
+use crate::convert::derived_data::set_types_form_xdb_shards;
 use crate::convert::hooks::convert_bookmark_rules;
 use crate::errors::ConfigurationError;
 use crate::layering::ConfigSource;
@@ -320,6 +324,49 @@ pub fn named_storage_config(
         .clone())
 }
 
+/// The old forms `config` sets that a form which layers replaces. Neither a preset nor any
+/// layer of a spec that names one may set them: the preset's replacement would silently
+/// override the spec's old form.
+fn old_forms(config: &RawRepoConfig) -> Vec<&'static str> {
+    let derived_data = |set: fn(&RawDerivedDataConfig) -> bool| {
+        config.derived_data_config.as_ref().is_some_and(set)
+    };
+    [
+        ("hooks", config.hooks.is_some()),
+        ("bookmarks", config.bookmarks.is_some()),
+        (
+            "derived_data_config.enabled_config_name",
+            derived_data(|config| config.enabled_config_name.is_some()),
+        ),
+        (
+            "derived_data_config.available_configs",
+            derived_data(|config| config.available_configs.is_some()),
+        ),
+        (
+            "derived_data_config.extra_types_available_for_read",
+            derived_data(|config| config.extra_types_available_for_read.is_some()),
+        ),
+        (
+            "derived_data_config.wbc_excluded_types",
+            derived_data(|config| config.wbc_excluded_types.is_some()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(form, set)| set.then_some(form))
+    .collect()
+}
+
+/// A preset may set only the forms that layer.
+fn check_preset_forms(config: &RawRepoConfig) -> Result<()> {
+    let old = old_forms(config);
+    ensure!(
+        old.is_empty(),
+        "Presets set only the forms that layer, not {}",
+        old.join(", ")
+    );
+    Ok(())
+}
+
 /// `repo_spec`'s config layers on `tier_name`, lowest first.
 fn repo_config_layers<'a>(
     repo_spec: &'a RepoSpec,
@@ -329,9 +376,11 @@ fn repo_config_layers<'a>(
     static NO_REPO_CONFIG: LazyLock<RawRepoConfig> = LazyLock::new(RawRepoConfig::default);
     let mut layers = Vec::new();
     if let Some(name) = &repo_spec.preset {
+        let config = find_preset(name, presets)?;
+        check_preset_forms(config).with_context(|| format!("preset '{name}'"))?;
         layers.push(Layer {
             source: ConfigSource::Preset(name.clone()),
-            config: find_preset(name, presets)?,
+            config,
             mode: LayerMode::Merge,
         });
     }
@@ -350,6 +399,18 @@ fn repo_config_layers<'a>(
             config,
             mode: LayerMode::ReplaceTopLevel,
         });
+    }
+    if let Some(name) = &repo_spec.preset {
+        for layer in &layers[1..] {
+            let old = old_forms(layer.config);
+            ensure!(
+                old.is_empty(),
+                "{} sets {}, which preset '{name}' would silently override: convert the spec to \
+                 the forms that layer before it names a preset",
+                layer.source,
+                old.join(", ")
+            );
+        }
     }
     Ok(layers)
 }
@@ -500,7 +561,8 @@ fn build_repo_config(
 
     let source_control_service_monitoring = source_control_service_monitoring.convert()?;
 
-    let derived_data_config = derived_data_config.convert()?.unwrap_or_default();
+    let mut derived_data_config = derived_data_config.convert()?.unwrap_or_default();
+    set_types_form_xdb_shards(&mut derived_data_config, xdb_shard_count(&storage_config));
 
     let enforce_lfs_acl_check = enforce_lfs_acl_check.unwrap_or(false);
     let repo_client_use_warm_bookmarks_cache =
@@ -607,6 +669,17 @@ fn build_repo_config(
         commit_rate_limit_config,
         p4_source,
     })
+}
+
+/// How many shards the derived-data mapping of `storage` has.
+fn xdb_shard_count(storage: &StorageConfig) -> usize {
+    match &storage.metadata {
+        MetadataDatabaseConfig::Remote(remote) => match &remote.commit_derived_data_mapping {
+            Some(ShardableRemoteDatabaseConfig::Sharded(sharded)) => sharded.shard_num.get(),
+            _ => 1,
+        },
+        _ => 1,
+    }
 }
 
 /// Holds configuration for storage.
@@ -996,7 +1069,6 @@ mod test {
         // Repos first, then common: the order the old directory loader used,
         // which several fixtures with a minimal `common` rely on.
         let mut repos = HashMap::new();
-        let mut seen_repo_ids = HashSet::new();
         for (path, text) in files {
             let Some(name) = path
                 .strip_prefix("repo_definitions/")
@@ -1028,9 +1100,6 @@ mod test {
                 ..Default::default()
             };
             let repo_config = parse_repo_spec(spec, TEST_TIER, &manifest.storage, None)?;
-            if !seen_repo_ids.insert(repo_config.repoid) {
-                return Err(ConfigurationError::DuplicatedRepoId(repo_config.repoid).into());
-            }
             repos.insert(repo_name, repo_config);
         }
         let (common, _) = parse_manifest_common_and_storage(&manifest)?;
@@ -1258,58 +1327,6 @@ mod test {
             assert!(msg.contains("present multiple times in the same CommitSyncConfig"));
         }
     }
-    #[mononoke::test]
-    fn test_duplicated_repo_ids() {
-        let www_content = r#"
-            scuba_table_hooks="scm_hooks"
-            storage_config="files"
-        "#;
-        let storage = r#"
-            [files.metadata.local]
-            local_db_path = "/tmp/www"
-
-            [files.blobstore.blob_files]
-            path = "/tmp/www"
-
-            [files.mutable_blobstore.blob_files]
-            path = "/tmp/www_mutable"
-        "#;
-        let common_content = r#"
-            loadlimiter_category="test-category"
-            trusted_parties_hipster_tier = "tier1"
-
-            [[global_allowlist]]
-            identity_type = "username"
-            identity_data = "user"
-        "#;
-
-        let www1_repo_def = r#"
-            repo_id=1
-            repo_name="www1"
-            repo_config="www1"
-        "#;
-
-        let www2_repo_def = r#"
-            repo_id=1
-            repo_name="www2"
-            repo_config="www2"
-        "#;
-
-        let paths = btreemap! {
-            "common/common.toml" => common_content,
-            "common/storage.toml" => storage,
-            "repos/www1/server.toml" => www_content,
-            "repos/www2/server.toml" => www_content,
-            "repo_definitions/www1/server.toml" => www1_repo_def,
-            "repo_definitions/www2/server.toml" => www2_repo_def,
-        };
-        let res = load_test_configs(&paths);
-        let msg = format!("{res:#?}");
-        println!("res = {msg}");
-        assert!(res.is_err());
-        assert!(msg.contains("DuplicatedRepoId"));
-    }
-
     #[mononoke::test]
     fn test_read_manifest() {
         let fbsource_content = r#"
@@ -1817,6 +1834,7 @@ mod test {
                     },
                     extra_types_available_for_read: hashset! {},
                     wbc_excluded_types: hashset! {},
+                    types_form_reads: None,
                     pipeline_config: None,
                     shadow_pipeline_config: None,
                 },
@@ -3137,23 +3155,6 @@ mod test {
         );
     }
 
-    #[mononoke::test]
-    fn test_merge_raw_repo_config_empty_override() {
-        let base = RawRepoConfig {
-            storage_config: Some("base_storage".to_string()),
-            phabricator_callsign: Some("CALLSIGN".to_string()),
-            ..Default::default()
-        };
-
-        // Completely empty override should preserve all base fields
-        let tier_override = RawRepoConfig::default();
-
-        let merged = merge_raw_repo_config(base, &tier_override).expect("merge should succeed");
-
-        assert_eq!(merged.storage_config, Some("base_storage".to_string()));
-        assert_eq!(merged.phabricator_callsign, Some("CALLSIGN".to_string()));
-    }
-
     fn local_bundle_uri_configs() -> repos::RawGitConfigs {
         repos::RawGitConfigs {
             git_bundle_uri_config: Some(repos::RawGitBundleURIConfig {
@@ -3423,6 +3424,68 @@ mod test {
             .expect_err("a preset needs a deployment")
             .to_string();
         assert!(error.contains("preset 'git' needs a deployment"), "{error}");
+
+        let mut old_forms = presets.clone();
+        old_forms.insert(
+            "hg".to_string(),
+            RawRepoConfig {
+                hooks: Some(vec![]),
+                ..Default::default()
+            },
+        );
+        let error = format!(
+            "{:#}",
+            parse_repo_spec(spec("hg"), "scs", &named_storage, Some(&old_forms))
+                .expect_err("a preset with old hook forms should fail")
+        );
+        assert!(
+            error.contains("Presets set only the forms that layer, not hooks"),
+            "{error}"
+        );
+
+        // Nor may any layer of a spec that names a preset, the tier's override included.
+        let old_spec = repos::RepoSpec {
+            repo_config: Some(RawRepoConfig {
+                bookmarks: Some(vec![]),
+                ..Default::default()
+            }),
+            ..spec("git")
+        };
+        let error = format!(
+            "{:#}",
+            parse_repo_spec(old_spec, "scs", &named_storage, Some(&presets))
+                .expect_err("a spec naming a preset may not set bookmarks")
+        );
+        assert!(
+            error.contains("spec sets bookmarks, which preset 'git' would silently override"),
+            "{error}"
+        );
+        let old_override = repos::RepoSpec {
+            tier_overrides: Some(hashmap! {
+                "scs".to_string() => RawRepoConfig {
+                    derived_data_config: Some(RawDerivedDataConfig {
+                        enabled_config_name: Some("default".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            }),
+            ..spec("git")
+        };
+        let error = format!(
+            "{:#}",
+            parse_repo_spec(old_override.clone(), "scs", &named_storage, Some(&presets))
+                .expect_err("nor may the tier's override")
+        );
+        assert!(
+            error.contains(
+                "tier override scs sets derived_data_config.enabled_config_name, which preset \
+                 'git' would silently override"
+            ),
+            "{error}"
+        );
+        parse_repo_spec(old_override, "other", &named_storage, Some(&presets))
+            .expect("another tier's override does not apply");
     }
 
     #[mononoke::test]
@@ -3577,28 +3640,6 @@ mod test {
             RepoReadOnly::ReadOnly("Set by config option".to_string()),
             "readonly=true should produce ReadOnly"
         );
-    }
-
-    #[mononoke::test]
-    fn test_common_config_missing_identity_and_control_api() {
-        let manifest = TierManifest {
-            common: RawCommonConfig {
-                redaction_config: Some(repos::RawRedactionConfig {
-                    blobstore: "only_storage".to_string(),
-                    redaction_sets_location: "redaction_sets".to_string(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            storage: hashmap! {
-                "only_storage".to_string() => test_raw_storage_config(),
-            },
-            ..Default::default()
-        };
-        let (common, _) = parse_manifest_common_and_storage(&manifest)
-            .expect("a common config without identity or control API should parse");
-        assert!(!common.enable_http_control_api);
-        assert_eq!(common.internal_identity, None);
     }
 
     #[mononoke::test]

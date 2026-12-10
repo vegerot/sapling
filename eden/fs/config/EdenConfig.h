@@ -49,6 +49,13 @@ namespace facebook::eden {
 extern const AbsolutePath kUnspecifiedDefault;
 
 /**
+ * The path of the dynamic config file in the EdenFS state directory, relative
+ * to that directory.
+ */
+constexpr RelativePathPiece kStateDirDynamicConfigPath{
+    "config/edenfs_dynamic.rc"};
+
+/**
  * EdenConfig holds the Eden configuration settings. It is constructed from
  * cli settings, user configuration files, system configuration files and
  * default values. It provides methods to determine if configuration files
@@ -120,6 +127,14 @@ class EdenConfig : private ConfigSettingManager {
    * Unconditionally apply all ConfigSources to the ConfigSettings.
    */
   void reload();
+
+  /**
+   * Replaces the ConfigSource of the type of `source` with `source`:
+   * - Removes the values of the old ConfigSource of that type.
+   * - Applies `source` to the ConfigSettings.
+   * The precedence comes from the type, so it does not change.
+   */
+  void replaceSource(std::shared_ptr<ConfigSource> source);
 
   /**
    * If any ConfigSources are stale, clones this EdenConfig and applies the
@@ -975,12 +990,14 @@ class EdenConfig : private ConfigSettingManager {
       this};
 
   /**
-   * When set, mounting a checkout whose overlay was shut down cleanly starts
-   * from the overlay's root directory instead of first fetching the root tree
-   * of its commit, a fetch that can need the network and a client
-   * certificate. After an unclean shutdown the root tree is still fetched,
-   * before the overlay check, and the mount fails if it cannot be. Ignored on
-   * Windows.
+   * When set, a mount creates the root inode from the overlay's root directory
+   * instead of first fetching the root tree of its commit, a fetch that can
+   * need the network and a client certificate. The tree is fetched only when
+   * it is needed: when the overlay has no root directory, and before the
+   * overlay check that runs after an unclean shutdown, where a failed fetch
+   * fails the mount. With overlay:online-fsck, an unclean shutdown that left a
+   * valid inode reservation runs no overlay check, so the mount does not need
+   * the tree. Ignored on Windows.
    */
   ConfigSetting<bool> mountWithoutRootTree{
       "mount:mount-without-root-tree",
@@ -1945,6 +1962,15 @@ class EdenConfig : private ConfigSettingManager {
    */
   ConfigSetting<bool> enableStackTraceUpload{
       "telemetry:enable-stack-trace-upload",
+      false,
+      this};
+
+  /**
+   * Send stack traces through the asynchronous logger instead of uploading
+   * directly to Manifold. Requires enableStackTraceUpload.
+   */
+  ConfigSetting<bool> uploadStackTracesViaScribe{
+      "telemetry:upload-stack-traces-via-scribe",
       false,
       this};
 

@@ -254,7 +254,7 @@ rust_library(
 
 rust_library(
     name = "s3blob",
-    srcs = glob(["s3blob/src/*.rs"]),
+    srcs = glob(["s3blob/src/**/*.rs"]),
     autocargo = {"cargo_toml_dir": "s3blob"},
     deps = [
         "fbsource//third-party/rust:anyhow",
@@ -269,6 +269,7 @@ rust_library(
         "fbsource//third-party/rust:rusoto_s3",
         "fbsource//third-party/rust:rusoto_sts",
         "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
         "//common/rust/shed/futures_stats:futures_stats",
         "//common/rust/shed/time_ext:time_ext",
         "//eden/mononoke/blobstore:blobstore",
@@ -408,6 +409,11 @@ rust_library(
     name = "memblob",
     srcs = glob(["memblob/src/*.rs"]),
     autocargo = {"cargo_toml_dir": "memblob"},
+    test_deps = [
+        "//common/rust/shed/fbinit:fbinit",
+        "//common/rust/shed/fbinit:fbinit-tokio",
+        "//eden/mononoke/common/mononoke_macros:mononoke_macros",
+    ],
     deps = [
         "fbsource//third-party/rust:anyhow",
         "fbsource//third-party/rust:async-trait",
@@ -531,6 +537,27 @@ rust_library(
 )
 
 rust_library(
+    name = "blobstore_expiry",
+    srcs = glob(["blobstore_expiry/src/**/*.rs"]),
+    autocargo = {"cargo_toml_dir": "blobstore_expiry"},
+    test_deps = [
+        "fbsource//third-party/rust:async-trait",
+        ":memblob",
+        "//common/rust/shed/fbinit:fbinit",
+        "//common/rust/shed/fbinit:fbinit-tokio",
+        "//eden/mononoke/common/mononoke_macros:mononoke_macros",
+    ],
+    deps = [
+        "fbsource//third-party/rust:anyhow",
+        "fbsource//third-party/rust:futures",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
+        ":blobstore",
+        "//eden/mononoke/servers/slapi/slapi_server/context:context",
+    ],
+)
+
+rust_library(
     name = "blobstore_stats",
     srcs = glob(["blobstore_stats/src/*.rs"]),
     autocargo = {"cargo_toml_dir": "blobstore_stats"},
@@ -594,6 +621,7 @@ rust_library(
     ]),
     autocargo = {"cargo_toml_dir": "ephemeral_blobstore"},
     test_deps = [
+        "fbsource//third-party/rust:bytes",
         "fbsource//third-party/rust:maplit",
         ":memblob",
         ":packblob",
@@ -624,6 +652,7 @@ rust_library(
         "fbsource//third-party/rust:tracing",
         "fbsource//third-party/rust:vec1",
         ":blobstore",
+        ":blobstore_expiry",
         ":prefixblob",
         "//common/rust/shed/facet:facet",
         "//common/rust/shed/futures_lazy_shared:futures_lazy_shared",

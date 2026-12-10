@@ -25,6 +25,7 @@ use serde_json::Value;
 mod change_impact;
 mod check;
 mod compare;
+mod convert;
 mod deployment_specs;
 mod minimise;
 mod show;
@@ -60,6 +61,10 @@ pub enum ConfigSubcommand {
     /// can't resolve a preset, so apply the result only once every job that
     /// reads the specs loads them through a deployment.
     Minimise(minimise::MinimiseArgs),
+    /// Rewrite repo specs' hooks and derived data config into the forms that
+    /// layer through presets, checking that every service of the deployment
+    /// that serves each repo still loads an equivalent config.
+    Convert(convert::ConvertArgs),
 }
 
 pub async fn run(app: MononokeApp, args: CommandArgs) -> Result<()> {
@@ -71,6 +76,7 @@ pub async fn run(app: MononokeApp, args: CommandArgs) -> Result<()> {
             change_impact::run(app, change_impact_args).await
         }
         ConfigSubcommand::Minimise(args) => minimise::run(app, args).await,
+        ConfigSubcommand::Convert(args) => convert::run(app, args).await,
     }
 }
 
@@ -160,10 +166,14 @@ fn leaves<'a>(
         return lines;
     }
     match value {
-        Value::Object(fields) if !fields.is_empty() => fields
-            .iter()
-            .flat_map(|(field, value)| leaves(value, path.clone().key(field.as_str()), unions))
-            .collect(),
+        Value::Object(fields) if !fields.is_empty() => {
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by_key(|(field, _)| field_order(field));
+            fields
+                .into_iter()
+                .flat_map(|(field, value)| leaves(value, path.clone().key(field.as_str()), unions))
+                .collect()
+        }
         Value::Array(items) if !items.is_empty() => items
             .iter()
             .enumerate()
@@ -171,6 +181,16 @@ fn leaves<'a>(
             .collect(),
         _ => vec![(path, Leaf::Value(value))],
     }
+}
+
+/// The order of an object's fields: regeneration names (`r1`, `r2`, ...,
+/// `r10`) by number, other names alphabetically.
+fn field_order(field: &str) -> (Option<u64>, &str) {
+    let number = field
+        .strip_prefix('r')
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok());
+    (number, field)
 }
 
 #[cfg(test)]
@@ -207,6 +227,24 @@ mod tests {
                 "pushrebase.remote_mode.remote_land_service.host_port = \"host:1\"",
                 "zelos_config = zelos_tier",
                 "zelos_config.zelos_tier = \"tier\"",
+            ]
+        );
+    }
+
+    #[mononoke::test]
+    fn test_leaves_list_regenerations_by_number() {
+        let value = json!({"regenerations": {"r10": 1, "r2": 2, "r1": 3}, "batch_size": 4});
+        let lines: Vec<String> = leaves(&value, ConfigPath::new(), &HashSet::new())
+            .into_iter()
+            .map(|(path, value)| format!("{path} = {value}"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "batch_size = 4",
+                "regenerations.r1 = 3",
+                "regenerations.r2 = 2",
+                "regenerations.r10 = 1",
             ]
         );
     }

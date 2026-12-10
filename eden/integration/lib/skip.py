@@ -57,6 +57,7 @@ if sys.platform == "win32":
         "info_test.InfoTestHg": True,
         "materialized_query_test.MaterializedQueryTestHg": True,
         "mmap_test.MmapTestHg": True,
+        "mount_root_tree_test.MountWithoutRootTreeOnlineFsckTestHg": True,  # Windows always fetches the root tree
         "mount_root_tree_test.MountWithoutRootTreeTestHg": True,  # Windows always fetches the root tree
         "mount_test.MountTestHg": True,
         "oexcl_test.OpenExclusiveTestHg": True,
@@ -143,6 +144,12 @@ if sys.platform == "win32":
             "test_grep_directory_from_subdirectory",
         ],
         "hg.rebase_test.RebaseTest": ["test_rebase_commit_with_independent_folder"],
+        # These expect a restricted directory to fail a listing with EACCES
+        # and to stat with mode 0. ProjectedFS does neither.
+        "hg.restricted_tree_test.RestrictedTreeOmittedModeRebaseTest": True,
+        "hg.restricted_tree_test.RestrictedTreeOmittedModeTest": True,
+        "hg.restricted_tree_test.RestrictedTreeRebaseCombinedEnforcementTest": True,
+        "hg.restricted_tree_test.RestrictedTreeTest": True,
         "hg.rm_test.RmTest": [
             "test_rm_directory_with_modification",
             "test_rm_modified_file_permissions",
