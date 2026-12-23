@@ -12,7 +12,7 @@ path = "lib.rs"
 
 [dependencies]
 acl_manifest = { version = "0.1.0", path = "../acl_manifest" }
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 basename_suffix_skeleton_manifest_v3 = { version = "0.1.0", path = "../basename_suffix_skeleton_manifest_v3" }
 blame = { version = "0.1.0", path = "../blame" }
@@ -32,7 +32,7 @@ futures = { version = "0.3.34", features = ["async-await", "compat"] }
 git_types = { version = "0.1.0", path = "../../git/git_types" }
 history_manifest = { version = "0.1.0", path = "../history_manifest" }
 inferred_copy_from = { version = "0.1.0", path = "../inferred_copy_from" }
-itertools = "0.15.0"
+itertools = "0.16.0"
 mercurial_derivation = { version = "0.1.0", path = "../mercurial_derivation" }
 metaconfig_types = { version = "0.1.0", path = "../../metaconfig/types" }
 mononoke_macros = { version = "0.1.0", path = "../../common/mononoke_macros" }

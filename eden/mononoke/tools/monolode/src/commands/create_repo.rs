@@ -13,14 +13,13 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
-use git_source_of_truth::SqlGitSourceOfTruthConfigBuilder;
+use git_symbolic_refs::SqlGitSymbolicRefsBuilder;
 use sql_construct::SqlConstruct;
 
-use crate::commands::passthrough;
 use crate::config;
-use crate::deployment::Binary;
 use crate::deployment::DeploymentLock;
 use crate::deployment::LocalDeployment;
+use crate::git_db;
 use crate::services;
 use crate::services::Service;
 
@@ -58,12 +57,11 @@ pub(crate) fn run(deployment: &LocalDeployment, Args { name, hg, git, id }: &Arg
 /// push need. Returns the repo id.
 fn create(deployment: &LocalDeployment, name: &str, git: bool, id: Option<i32>) -> Result<i32> {
     let _lock = DeploymentLock::acquire(&deployment.dir)?;
-    let mut manifest = config::read_json(&deployment.deployment_path())?;
+    let mut manifest = config::read_deployment(&deployment.deployment_path())?;
     if config::repo_names(&manifest).iter().any(|n| n == name) {
         bail!("repo {name} already exists in this local deployment");
     }
     let repo_id = config::allocate_repo_id(&manifest, id)?;
-    let previous_manifest = manifest.clone();
     let spec_path = config::repo_spec_path(&deployment.config_dir(), name);
     let spec = if git {
         config::git_repo_spec(name, repo_id)
@@ -71,89 +69,40 @@ fn create(deployment: &LocalDeployment, name: &str, git: bool, id: Option<i32>) 
         config::hg_repo_spec(name, repo_id)
     };
     config::validate(&manifest, std::slice::from_ref(&spec))?;
-    config::write_json_atomic(&spec_path, &spec)?;
     manifest["repos"]
         .as_array_mut()
         .ok_or_else(|| anyhow!("manifest repos is not an array"))?
         .push(config::deployment_repo(name, repo_id));
     config::validate(&manifest, &[])?;
-    config::write_json_atomic(&deployment.deployment_path(), &manifest)?;
+    // A git server loads a repo's symrefs once, when it builds the repo, so
+    // they are written before the manifest lists the repo. Rows left behind
+    // by a failure are replaced when the repo is created again.
     if git {
-        let setup = record_mononoke_as_source_of_truth(
-            &config::sqlite_db_path(&deployment.dir),
-            repo_id,
-            name,
-        )
-        .and_then(|()| create_head_symref(deployment, name));
-        if let Err(err) = setup {
-            // Unregister the repo so it can be created again. A
-            // source-of-truth row left behind is replaced then.
-            let undo = config::write_json_atomic(&deployment.deployment_path(), &previous_manifest)
-                .and_then(|()| {
-                    std::fs::remove_file(&spec_path)
-                        .with_context(|| format!("removing {}", spec_path.display()))
-                });
-            return Err(match undo {
-                Ok(()) => err,
-                Err(e) => err.context(format!("removing the half-created repo also failed: {e:#}")),
-            });
-        }
+        let db = config::sqlite_db_path(&deployment.dir);
+        git_db::record_source_of_truth(&db, repo_id, name, Some(git_db::SourceOfTruth::Mononoke))?;
+        create_head_symref(&db, repo_id)?;
     }
+    config::write_json_atomic(&spec_path, &spec)?;
+    config::write_deployment(&deployment.deployment_path(), &manifest)?;
     Ok(repo_id)
 }
 
-/// Record Mononoke as the source of truth for a git repo: the git server
-/// refuses pushes to a repo without that row. The name is stored as bytes,
-/// as the server looks it up.
-fn record_mononoke_as_source_of_truth(db: &Path, repo_id: i32, name: &str) -> Result<()> {
+/// Point the repo's `HEAD` at the `main` branch, so a plain git clone
+/// checks it out. The names are stored as bytes, as Mononoke writes them:
+/// a text row would not be replaced when `gitimport` or `admin` sets `HEAD`.
+fn create_head_symref(db: &Path, repo_id: i32) -> Result<()> {
     let conn =
         rusqlite::Connection::open(db).with_context(|| format!("opening {}", db.display()))?;
     // A running server may hold the database.
     conn.busy_timeout(Duration::from_secs(30))?;
-    conn.execute_batch(SqlGitSourceOfTruthConfigBuilder::CREATION_QUERY)
-        .context("creating the git source-of-truth table")?;
+    conn.execute_batch(SqlGitSymbolicRefsBuilder::CREATION_QUERY)
+        .context("creating the git symbolic refs table")?;
     conn.execute(
-        "REPLACE INTO git_repositories_source_of_truth (repo_id, repo_name, source_of_truth) \
-         VALUES (?1, ?2, 'mononoke')",
-        rusqlite::params![repo_id, name.as_bytes()],
+        "REPLACE INTO git_symbolic_refs (repo_id, symref_name, ref_name, ref_type) \
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![repo_id, &b"HEAD"[..], &b"main"[..], &b"branch"[..]],
     )
-    .with_context(|| format!("recording Mononoke as the source of truth for {name}"))?;
-    Ok(())
-}
-
-/// Point the repo's `HEAD` at `heads/main`, so a plain git clone checks it
-/// out. Needs the admin tool; a deployment without one (a test that does
-/// not stage it) gets a note instead.
-fn create_head_symref(deployment: &LocalDeployment, name: &str) -> Result<()> {
-    if deployment.binary(Binary::Admin).is_err() {
-        eprintln!(
-            "note: no admin binary, so {name} has no HEAD symref for git clones to check out"
-        );
-        return Ok(());
-    }
-    let args: Vec<String> = [
-        "git-symref",
-        "-R",
-        name,
-        "create",
-        "--symref-name",
-        "HEAD",
-        "--ref-name",
-        "main",
-        "--ref-type",
-        "branch",
-    ]
-    .map(str::to_owned)
-    .into();
-    let output = passthrough::tool_command(deployment, Binary::Admin, &args)?
-        .output()
-        .context("running admin git-symref")?;
-    if !output.status.success() {
-        bail!(
-            "creating the HEAD symref for {name} failed:\n{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
+    .context("creating the HEAD symref")?;
     Ok(())
 }
 
@@ -203,30 +152,6 @@ mod tests {
     use crate::deployment::Binary;
     use crate::deployment::DeploymentState;
     use crate::deployment::find_deployment;
-
-    #[test]
-    fn git_repos_get_mononoke_as_their_source_of_truth() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = dir.path().join("sqlite_dbs");
-        record_mononoke_as_source_of_truth(&db, 7, "gitrepo").expect("record");
-        // Recording again (a recreated repo) replaces the row.
-        record_mononoke_as_source_of_truth(&db, 7, "gitrepo").expect("record again");
-        let conn = rusqlite::Connection::open(&db).expect("open");
-        let rows: Vec<(i32, Vec<u8>, String)> = conn
-            .prepare(
-                "SELECT repo_id, repo_name, source_of_truth FROM git_repositories_source_of_truth",
-            )
-            .expect("prepare")
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .expect("query")
-            .collect::<rusqlite::Result<_>>()
-            .expect("rows");
-        assert_eq!(
-            rows,
-            vec![(7, b"gitrepo".to_vec(), "mononoke".to_owned())],
-            "one row, with the name stored as bytes"
-        );
-    }
 
     /// Initialise a local deployment under `root` from placeholder binaries
     /// in `root/bins`, with `admin` a shell script running `admin_script`.
@@ -278,24 +203,88 @@ mod tests {
     }
 
     #[test]
+    fn git_repos_get_a_head_before_they_are_listed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let deployment =
+            find_deployment(Some(init_test_deployment(dir.path(), "exit 0"))).expect("deployment");
+        let repo_id = create(&deployment, "gitrepo", true, None).expect("created");
+        let conn =
+            rusqlite::Connection::open(config::sqlite_db_path(&deployment.dir)).expect("open");
+        assert_eq!(
+            symrefs(&conn),
+            vec![(
+                repo_id,
+                b"HEAD".to_vec(),
+                b"main".to_vec(),
+                b"branch".to_vec()
+            )]
+        );
+    }
+
+    #[test]
+    fn imported_head_replaces_the_default_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let deployment =
+            find_deployment(Some(init_test_deployment(dir.path(), "exit 0"))).expect("deployment");
+        let repo_id = create(&deployment, "gitrepo", true, None).expect("created");
+        let conn =
+            rusqlite::Connection::open(config::sqlite_db_path(&deployment.dir)).expect("open");
+        // As `gitimport` records the imported repo's `HEAD`: Mononoke binds
+        // the names as bytes.
+        conn.execute(
+            "REPLACE INTO git_symbolic_refs (repo_id, symref_name, ref_name, ref_type) \
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![repo_id, &b"HEAD"[..], &b"other"[..], &b"branch"[..]],
+        )
+        .expect("set HEAD");
+        assert_eq!(
+            symrefs(&conn),
+            vec![(
+                repo_id,
+                b"HEAD".to_vec(),
+                b"other".to_vec(),
+                b"branch".to_vec()
+            )],
+            "the default HEAD row is replaced, not kept beside the new one"
+        );
+    }
+
+    fn symrefs(conn: &rusqlite::Connection) -> Vec<(i32, Vec<u8>, Vec<u8>, Vec<u8>)> {
+        conn.prepare("SELECT repo_id, symref_name, ref_name, ref_type FROM git_symbolic_refs")
+            .expect("prepare")
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    }
+
+    #[test]
     fn failed_git_setup_leaves_no_half_created_repo() {
         let dir = tempfile::tempdir().expect("tempdir");
         let deployment =
-            find_deployment(Some(init_test_deployment(dir.path(), "exit 1"))).expect("deployment");
-        let err = create(&deployment, "gitrepo", true, None).expect_err("admin fails");
-        assert!(err.to_string().contains("HEAD symref"), "{err:#}");
+            find_deployment(Some(init_test_deployment(dir.path(), "exit 0"))).expect("deployment");
+        // The metadata database cannot be opened.
+        let db = config::sqlite_db_path(&deployment.dir);
+        std::fs::create_dir_all(&db).expect("a directory in the database's place");
+        let err = create(&deployment, "gitrepo", true, None).expect_err("the git setup fails");
+        assert!(
+            format!("{err:#}").contains("unable to open database file"),
+            "{err:#}"
+        );
         let manifest = config::read_json(&deployment.deployment_path()).expect("deployment");
         assert!(
             config::repo_names(&manifest).is_empty(),
-            "the repo is unregistered"
+            "the repo is not listed"
         );
         assert!(
             !config::repo_spec_path(&deployment.config_dir(), "gitrepo").exists(),
-            "its RepoSpec is removed"
+            "and has no RepoSpec"
         );
 
-        write_admin(dir.path(), "exit 0");
-        create(&deployment, "gitrepo", true, None).expect("created once the admin tool works");
+        std::fs::remove_dir(&db).expect("remove the directory");
+        create(&deployment, "gitrepo", true, None).expect("created once the database opens");
     }
 
     #[test]

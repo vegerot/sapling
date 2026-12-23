@@ -19,6 +19,7 @@ cpp_unittest(
     # network_access value, local runs put the tests in a user namespace without a uid
     # map. In that namespace, the kernel refuses a nested user namespace.
     network_access = network_access_utils.all(),
+    supports_static_listing = False,
     deps = [
         "fbsource//third-party/googletest:gmock",
         "fbsource//third-party/googletest:gtest",
@@ -40,8 +41,8 @@ cpp_unittest(
         "fbsource//xplat/folly/portability:fcntl",
         "fbsource//xplat/folly/synchronization:baton",
         "fbsource//xplat/folly/synchronization:saturating_semaphore",
-        "fbsource//xplat/folly/test:test_utils",
         "fbsource//xplat/folly/testing:test_util",
+        "fbsource//xplat/folly/testing:test_utils",
         "//eden/common/telemetry:log_info",
         "//eden/common/testharness:scoped_env_var",
         "//eden/common/testharness:temp_file",

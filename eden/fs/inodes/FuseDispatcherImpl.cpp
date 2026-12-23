@@ -13,6 +13,10 @@
 
 #include "eden/common/utils/FaultInjector.h"
 #include "eden/common/utils/SystemError.h"
+#include "eden/fs/eden-config.h"
+#ifdef EDEN_HAVE_FBK_KERNEL_VERSION
+#include "eden/fs/facebook/FbkKernelVersion.h" // @manual
+#endif
 #include "eden/fs/fuse/FuseDirList.h"
 #include "eden/fs/inodes/EdenMount.h"
 #include "eden/fs/inodes/FileInode.h"
@@ -57,6 +61,19 @@ FuseDispatcher::Attr attrForInodeWithCorruptOverlay(
       inode.getStatForCorruptOverlay(), kBrokenInodeCacheSeconds};
 }
 
+// Take the kernel's reference only if the timeout hasn't won. Call this last:
+// once the handler claims the reply, shutdown and takeover wait for it to
+// finish, including any lock waits while dropping local inode pointers.
+fuse_entry_out entryWithFsReference(
+    InodeBase& inode,
+    ObjectFetchContext& context,
+    fuse_entry_out entry) {
+  if (context.claimFsReply(inode.getNodeId().get())) {
+    inode.incFsRefcount();
+  }
+  return entry;
+}
+
 bool isRestrictedTreeStat(const struct stat& st) {
   return S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0;
 }
@@ -64,7 +81,7 @@ bool isRestrictedTreeStat(const struct stat& st) {
 } // namespace
 
 FuseDispatcherImpl::FuseDispatcherImpl(EdenMount* mount)
-    : FuseDispatcher(mount->getStats().copy()),
+    : FuseDispatcher(mount->getStats().copy(), mount->getMountRequestInfo()),
       mount_(mount),
       inodeMap_(mount_->getInodeMap()) {}
 
@@ -89,18 +106,39 @@ uint64_t FuseDispatcherImpl::computeTtlForStat(const struct stat& st) const {
   return computeTtl();
 }
 
+bool hasFuseInvalEntryNegativeDentryBug(const LinuxKernelVersion& version) {
+  // Linux regression c9ba789dad15ba65662bba17595c0aeaa0cfcf1c (included since
+  // 6.19) broke FUSE_NOTIFY_INVAL_ENTRY for negative dentries.
+  // Reverted upstream in 6e1b235627bb (7.2-rc1) and 779b7f1fcdee (7.1.4).
+  // https://lore.kernel.org/linux-fsdevel/CAFbF8N7++zopZuEcsKRxBV_sgOGCbzCY0hOyMw1SiGAtuzGhyQ@mail.gmail.com/
+  if (version.major == 6) {
+    return version.minor >= 19;
+  }
+  if (version.major == 7) {
+    if (version.minor == 0) {
+      return true;
+    }
+    if (version.minor == 1) {
+      if (version.patch >= 4) {
+        return false;
+      }
+#ifdef EDEN_HAVE_FBK_KERNEL_VERSION
+      if (hasBackportedFuseInvalEntryFix(version)) {
+        return false;
+      }
+#endif
+      return true;
+    }
+  }
+  return false;
+}
+
 uint64_t FuseDispatcherImpl::computeNegativeEntryTtl() const {
 #ifdef __linux__
-  // Workaround Linux regression where INVAL_ENTRY cannot invalidate negative
-  // dentries by setting TTL to 0.
-  // First bad commit: c9ba789dad15ba65662bba17595c0aeaa0cfcf1c, included
-  // since 6.19.
-  // https://lore.kernel.org/linux-fsdevel/CAFbF8N7++zopZuEcsKRxBV_sgOGCbzCY0hOyMw1SiGAtuzGhyQ@mail.gmail.com/
-  // TODO: Check upstream fix version and disable the mitigation accordingly.
   static const bool hasBrokenKernel = [] {
     try {
       auto version = getRunningLinuxKernelVersion();
-      if (version.major > 6 || (version.major == 6 && version.minor >= 19)) {
+      if (hasFuseInvalEntryNegativeDentryBug(version)) {
         XLOG(INFO, "Mitigate kernel INVAL_ENTRY bug. Negative dentry TTL=0.");
         return true;
       }
@@ -251,12 +289,15 @@ ImmediateFuture<fuse_entry_out> FuseDispatcherImpl::lookup(
             inode->markGcRef();
             return makeImmediateFutureWith(
                        [&]() { return inode->stat(context); })
-                .thenTry([this, inode](folly::Try<struct stat> maybeStat) {
+                .thenTry([this, inode, context = context.copy()](
+                             folly::Try<struct stat> maybeStat) {
                   if (maybeStat.hasValue()) {
-                    inode->incFsRefcount();
                     const auto& st = maybeStat.value();
-                    return computeEntryParam(
-                        FuseDispatcher::Attr{st, computeTtlForStat(st)});
+                    return entryWithFsReference(
+                        *inode,
+                        *context,
+                        computeEntryParam(
+                            FuseDispatcher::Attr{st, computeTtlForStat(st)}));
                   } else {
                     // The most common case for stat() failing is if this file
                     // is materialized but the data for it in the overlay is
@@ -278,9 +319,11 @@ ImmediateFuture<fuse_entry_out> FuseDispatcherImpl::lookup(
                         inode->getNodeId(),
                         inode->getLogPath(),
                         maybeStat.exception().what());
-                    inode->incFsRefcount();
-                    return computeEntryParam(
-                        attrForInodeWithCorruptOverlay(*inode));
+                    return entryWithFsReference(
+                        *inode,
+                        *context,
+                        computeEntryParam(
+                            attrForInodeWithCorruptOverlay(*inode)));
                   }
                 });
           });
@@ -395,9 +438,7 @@ ImmediateFuture<fuse_entry_out> FuseDispatcherImpl::create(
         auto child = inode->mknod(childName, mode, 0, InvalidationRequired::No);
         FuseDispatcher::Attr attr{
             child->statNewlyCreated(*context), computeTtl()};
-        // The kernel holds a reference only once the reply reaches it.
-        child->incFsRefcount();
-        return computeEntryParam(attr);
+        return entryWithFsReference(*child, *context, computeEntryParam(attr));
       });
 }
 
@@ -554,9 +595,7 @@ ImmediateFuture<fuse_entry_out> FuseDispatcherImpl::mknod(
             inode->mknod(childName, mode, rdev, InvalidationRequired::No);
         FuseDispatcher::Attr attr{
             child->statNewlyCreated(*context), computeTtl()};
-        // The kernel holds a reference only once the reply reaches it.
-        child->incFsRefcount();
-        return computeEntryParam(attr);
+        return entryWithFsReference(*child, *context, computeEntryParam(attr));
       });
 }
 
@@ -573,9 +612,7 @@ ImmediateFuture<fuse_entry_out> FuseDispatcherImpl::mkdir(
         auto child = inode->mkdir(childName, mode, InvalidationRequired::No);
         FuseDispatcher::Attr attr{
             child->statNewlyCreated(*context), computeTtl()};
-        // The kernel holds a reference only once the reply reaches it.
-        child->incFsRefcount();
-        return computeEntryParam(attr);
+        return entryWithFsReference(*child, *context, computeEntryParam(attr));
       });
 }
 
@@ -617,9 +654,8 @@ ImmediateFuture<fuse_entry_out> FuseDispatcherImpl::symlink(
             inode->symlink(childName, linkContents, InvalidationRequired::No);
         FuseDispatcher::Attr attr{
             symlinkInode->statNewlyCreated(*context), computeTtl()};
-        // The kernel holds a reference only once the reply reaches it.
-        symlinkInode->incFsRefcount();
-        return computeEntryParam(attr);
+        return entryWithFsReference(
+            *symlinkInode, *context, computeEntryParam(attr));
       });
 }
 

@@ -7,8 +7,8 @@
 
 #include "eden/fs/inodes/VirtualInodeLoader.h"
 #include <folly/coro/GtestHelpers.h>
-#include <folly/test/TestUtils.h>
 #include <folly/testing/TestUtil.h>
+#include <folly/testing/TestUtils.h>
 #include <gtest/gtest.h>
 #include <optional>
 #include <string_view>
@@ -69,10 +69,11 @@ CO_TEST(CoInodeLoader, loadSHA1) {
   auto fetchContext = ObjectFetchContext::getNullContext();
 
   {
+    const std::vector<std::string> paths{
+        "dir/a.txt", "not/exist/a", "not/exist/b", "dir/sub/b.txt"};
     auto results = co_await co_applyToVirtualInode(
         rootInode,
-        std::vector<std::string>{
-            "dir/a.txt", "not/exist/a", "not/exist/b", "dir/sub/b.txt"},
+        paths,
         [objectStore, fetchContext = fetchContext.copy()](
             VirtualInode inode,
             RelativePath path) -> folly::coro::now_task<Hash20> {
@@ -88,14 +89,15 @@ CO_TEST(CoInodeLoader, loadSHA1) {
   }
 
   {
+    const std::vector<std::string> paths{
+        "dir/sub/b.txt",
+        "dir/a.txt",
+        "not/exist/a",
+        "not/exist/b",
+        "dir/sub/b.txt"};
     auto results = co_await co_applyToVirtualInode(
         rootInode,
-        std::vector<std::string>{
-            "dir/sub/b.txt",
-            "dir/a.txt",
-            "not/exist/a",
-            "not/exist/b",
-            "dir/sub/b.txt"},
+        paths,
         [objectStore, fetchContext = fetchContext.copy()](
             VirtualInode inode,
             RelativePath path) -> folly::coro::now_task<Hash20> {
@@ -113,9 +115,10 @@ CO_TEST(CoInodeLoader, loadSHA1) {
   }
 
   {
+    const std::vector<std::string> paths{"dir/a.txt", "/invalid///exist/a"};
     auto results = co_await co_applyToVirtualInode(
         rootInode,
-        std::vector<std::string>{"dir/a.txt", "/invalid///exist/a"},
+        paths,
         [objectStore, fetchContext = fetchContext.copy()](
             VirtualInode inode,
             RelativePath path) -> folly::coro::now_task<Hash20> {
@@ -142,14 +145,13 @@ TEST(InodeLoader, notReady) {
     // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
     auto future =
         folly::coro::co_invoke(
-            [&]() -> folly::coro::Task<std::vector<folly::Try<Hash20>>> {
+            [&]()
+                -> folly::coro::movable_task<std::vector<folly::Try<Hash20>>> {
+              const std::vector<std::string> paths{
+                  "dir/a.txt", "not/exist/a", "not/exist/b", "dir/sub/b.txt"};
               co_return co_await co_applyToVirtualInode(
                   rootInode,
-                  std::vector<std::string>{
-                      "dir/a.txt",
-                      "not/exist/a",
-                      "not/exist/b",
-                      "dir/sub/b.txt"},
+                  paths,
                   [objectStore, fetchContext = fetchContext.copy()](
                       VirtualInode inode,
                       RelativePath path) -> folly::coro::now_task<Hash20> {
@@ -191,12 +193,13 @@ CO_TEST(CoInodeLoader, loadBlake3) {
   auto fetchContext = ObjectFetchContext::getNullContext();
 
   {
+    const std::vector<std::string> paths{
+        "dir/a.txt", "not/exist/a", "not/exist/b", "dir/sub/b.txt"};
     // Exercise co_applyToVirtualInode with a now_task-returning func
     // (co_getBlake3), covering the CoResultOf<now_task<T>> trait path.
     auto results = co_await co_applyToVirtualInode(
         rootInode,
-        std::vector<std::string>{
-            "dir/a.txt", "not/exist/a", "not/exist/b", "dir/sub/b.txt"},
+        paths,
         [objectStore, fetchContext = fetchContext.copy()](
             VirtualInode inode,
             RelativePath path) -> folly::coro::now_task<Hash32> {
@@ -217,10 +220,12 @@ CO_TEST(CoInodeLoader, loadBlake3) {
   }
 
   {
+    const std::vector<std::string> paths{
+        "dir/a.txt", "dir/sub/b.txt", "dir/a.txt"};
     // Verify duplicate paths return the same blake3 hash.
     auto results = co_await co_applyToVirtualInode(
         rootInode,
-        std::vector<std::string>{"dir/a.txt", "dir/sub/b.txt", "dir/a.txt"},
+        paths,
         [objectStore, fetchContext = fetchContext.copy()](
             VirtualInode inode,
             RelativePath path) -> folly::coro::now_task<Hash32> {
@@ -235,10 +240,11 @@ CO_TEST(CoInodeLoader, loadBlake3) {
   }
 
   {
+    const std::vector<std::string> paths{"dir/a.txt", "/invalid///exist/a"};
     // Verify malformed paths surface as per-result exceptions.
     auto results = co_await co_applyToVirtualInode(
         rootInode,
-        std::vector<std::string>{"dir/a.txt", "/invalid///exist/a"},
+        paths,
         [objectStore, fetchContext = fetchContext.copy()](
             VirtualInode inode,
             RelativePath path) -> folly::coro::now_task<Hash32> {
@@ -265,12 +271,13 @@ CO_TEST(CoInodeLoader, loadDigestHash) {
   auto fetchContext = ObjectFetchContext::getNullContext();
 
   {
+    const std::vector<std::string> paths{
+        "dir/a.txt", "not/exist/a", "not/exist/b", "dir/sub/b.txt"};
     // Exercise co_applyToVirtualInode with a now_task returning an optional,
     // matching the co_getDigestHash result type.
     auto results = co_await co_applyToVirtualInode(
         rootInode,
-        std::vector<std::string>{
-            "dir/a.txt", "not/exist/a", "not/exist/b", "dir/sub/b.txt"},
+        paths,
         [objectStore, fetchContext = fetchContext.copy()](
             VirtualInode inode,
             RelativePath path) -> folly::coro::now_task<std::optional<Hash32>> {
@@ -293,10 +300,12 @@ CO_TEST(CoInodeLoader, loadDigestHash) {
   }
 
   {
+    const std::vector<std::string> paths{
+        "dir/a.txt", "dir/sub/b.txt", "dir/a.txt"};
     // Verify duplicate paths return the same digest hash.
     auto results = co_await co_applyToVirtualInode(
         rootInode,
-        std::vector<std::string>{"dir/a.txt", "dir/sub/b.txt", "dir/a.txt"},
+        paths,
         [objectStore, fetchContext = fetchContext.copy()](
             VirtualInode inode,
             RelativePath path) -> folly::coro::now_task<std::optional<Hash32>> {
@@ -311,10 +320,11 @@ CO_TEST(CoInodeLoader, loadDigestHash) {
   }
 
   {
+    const std::vector<std::string> paths{"dir/a.txt", "/invalid///exist/a"};
     // Verify malformed paths surface as per-result exceptions.
     auto results = co_await co_applyToVirtualInode(
         rootInode,
-        std::vector<std::string>{"dir/a.txt", "/invalid///exist/a"},
+        paths,
         [objectStore, fetchContext = fetchContext.copy()](
             VirtualInode inode,
             RelativePath path) -> folly::coro::now_task<std::optional<Hash32>> {

@@ -2460,6 +2460,12 @@ struct RepoCreationRequest {
   /// (`STORAGE_CONFIG_REFUSED:org`). Every repo in a batch must land on the
   /// same engine (`STORAGE_CONFIG_REFUSED:batch`).
   10: optional string storage_config;
+  /// Prototype: create the repo as its entity in the repos CPEntity tenant
+  /// instead of a Configerator change. It exists when the call returns, so the
+  /// token has no mutation to poll. Only tasks that find repos missing from
+  /// their manifest by name serve it. Every repo in a batch must set the same
+  /// value. Refused unless the server has it switched on for the repo's org.
+  11: optional bool create_as_entity;
 }
 
 struct CreateReposParams {
@@ -2468,7 +2474,9 @@ struct CreateReposParams {
 }
 
 struct CreateReposToken {
-  // Mutation id of the config landing config change
+  // Mutation id of the config landing config change. Unset when the repos were
+  // created as entities (`RepoCreationRequest.create_as_entity`): they exist
+  // already, and there is nothing to poll.
   1: optional i64 mutation_id;
 }
 
@@ -3984,6 +3992,36 @@ stateful client exception RestrictedPathsAuthorizationError {
 }
 
 /// Service Definition
+///
+/// Every method has the same shape:
+///
+/// - Its name starts with its receiver, the object it acts on: `repo_` for a
+///   repo, `commit_` for a commit, `commit_path_` for a path in a commit,
+///   `tree_` and `file_` for a tree and a file.
+/// - Its first argument is the receiver's specifier, named after the
+///   receiver: `1: RepoSpecifier repo`, `1: CommitSpecifier commit`. Clients
+///   route a call by the repo its receiver names.
+/// - The receiver is named only by its specifier, never in the params. To
+///   address objects in a new way, add an optional field to the specifier.
+///   The params may name other objects the method relates the receiver to,
+///   such as the other commit `commit_compare` compares it with.
+/// - Its second argument is `params`, a struct named after the method:
+///   `repo_resolve_bookmark` takes `RepoResolveBookmarkParams`.
+/// - It returns a struct named after the method, so fields can be added
+///   later (`RepoResolveBookmarkResponse`), and throws `RequestError`,
+///   `InternalError` and `OverloadError`, plus any exception of its own.
+/// - Other types it uses are named after the method (`CommitCompareFile` for
+///   `commit_compare`), or after its receiver when several methods share them,
+///   so new names don't crowd the service's single namespace.
+/// - A method that takes a long time returns a token, and a `_poll` method
+///   takes the token and returns the result once it is ready.
+///
+/// A method takes only `params`, with no receiver, when there is no object
+/// for it to act on, or when the object may not exist: a call routed by a
+/// repo that doesn't exist fails before it reaches a server. Its comment says
+/// which (see `repo_exists`).
+///
+/// Some older methods don't follow this; don't copy them.
 
 @rust.RequestContext
 @thrift.DeprecatedUnvalidatedAnnotations{

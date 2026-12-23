@@ -8,7 +8,7 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 blobstore = { version = "0.1.0", path = "../../blobstore" }
 bookmarks = { version = "0.1.0", path = "../../repo_attributes/bookmarks" }
 content_manifest_derivation = { version = "0.1.0", path = "../../derived_data/content_manifest_derivation" }
@@ -25,8 +25,8 @@ repo_blobstore = { version = "0.1.0", path = "../../repo_attributes/repo_blobsto
 repo_derived_data = { version = "0.1.0", path = "../../repo_attributes/repo_derived_data" }
 sharding_ext = { version = "0.1.0", path = "../../cmdlib/sharding_ext" }
 stats = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 bonsai_hg_mapping = { version = "0.1.0", path = "../../repo_attributes/bonsai_hg_mapping" }

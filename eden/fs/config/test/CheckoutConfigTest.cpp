@@ -7,11 +7,13 @@
 
 #include "eden/fs/config/CheckoutConfig.h"
 
+#include <initializer_list>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 
-#include <folly/test/TestUtils.h>
 #include <folly/testing/TestUtil.h>
+#include <folly/testing/TestUtils.h>
 #include <gtest/gtest.h>
 
 #include "eden/common/utils/FileUtils.h"
@@ -80,6 +82,27 @@ TEST_F(CheckoutConfigTest, testLoadFromClientDirectory) {
   } else {
     EXPECT_EQ("/tmp/someplace", config->getMountPath());
   }
+}
+
+TEST_F(CheckoutConfigTest, CasDoesNotRequireRepositoryPath) {
+  writeFile(
+      configDotToml_,
+      folly::StringPiece{
+          "[repository]\ntype = \"cas\"\n"
+          "[cas]\nmanifest-digest = \"manifest\"\nuse-case = \"caf-testing\"\n"
+          "manifest-type = \"caf\"\n"})
+      .value();
+  auto config =
+      CheckoutConfig::loadFromClientDirectory(mountPoint_, clientDir_);
+  EXPECT_TRUE(config->getRepoSource().empty());
+}
+
+TEST_F(CheckoutConfigTest, OtherRepositoriesRequirePath) {
+  writeFile(configDotToml_, folly::StringPiece{"[repository]\ntype = \"hg\"\n"})
+      .value();
+  EXPECT_THROW(
+      CheckoutConfig::loadFromClientDirectory(mountPoint_, clientDir_),
+      std::runtime_error);
 }
 
 TEST_F(CheckoutConfigTest, testLoadWithIgnoredSettings) {
@@ -509,4 +532,63 @@ TEST_F(CheckoutConfigTest, testNonStringRedirectionTargetsAreSkipped) {
   std::unordered_map<std::string, std::string> expected{
       {"good-a", "/tmp/a"}, {"good-b", "/tmp/b"}, {"good-c", "/tmp/c"}};
   EXPECT_EQ(expected, *config->getLatestRedirectionTargets());
+}
+
+TEST_F(CheckoutConfigTest, CasDefaults) {
+  auto config =
+      CheckoutConfig::loadFromClientDirectory(mountPoint_, clientDir_);
+  EXPECT_EQ(config->getCasConfig().manifestDigest, "");
+  EXPECT_EQ(config->getCasConfig().useCase, "");
+  EXPECT_EQ(config->getCasConfig().manifestType, "");
+}
+
+TEST_F(CheckoutConfigTest, CasRequiresASection) {
+  writeFile(configDotToml_, StringPiece{"[repository]\ntype = \"cas\"\n"})
+      .value();
+  EXPECT_THROW_RE(
+      CheckoutConfig::loadFromClientDirectory(mountPoint_, clientDir_),
+      std::runtime_error,
+      "missing \\[cas\\] table");
+}
+
+TEST_F(CheckoutConfigTest, CasRequiresNonEmptyStringFields) {
+  const std::string contents =
+      "[repository]\ntype = \"cas\"\n"
+      "[cas]\nmanifest-digest = \"manifest\"\nuse-case = \"caf-testing\"\n"
+      "manifest-type = \"caf\"\n";
+  for (const auto* field : {"manifest-digest", "use-case", "manifest-type"}) {
+    SCOPED_TRACE(field);
+    const auto start = contents.find(field);
+    const auto length = contents.find('\n', start) - start + 1;
+    for (const auto* value : {"", "\"\"", "42", "true", "[]"}) {
+      SCOPED_TRACE(value);
+      auto invalid = contents;
+      invalid.replace(
+          start,
+          length,
+          *value ? std::string{field} + " = " + value + "\n" : "");
+      writeFile(configDotToml_, StringPiece{invalid}).value();
+      EXPECT_THROW_RE(
+          CheckoutConfig::loadFromClientDirectory(mountPoint_, clientDir_),
+          std::runtime_error,
+          field);
+    }
+  }
+}
+
+TEST_F(CheckoutConfigTest, CasConfiguration) {
+  writeFile(
+      configDotToml_,
+      StringPiece{
+          "[repository]\ntype = \"cas\"\n"
+          "[cas]\nmanifest-digest = \"manifest\"\nuse-case = \"caf-testing\"\nmanifest-type = \"future-format\"\n"})
+      .value();
+  auto config =
+      CheckoutConfig::loadFromClientDirectory(mountPoint_, clientDir_);
+  EXPECT_EQ(config->getRepoBackingStoreType(), BackingStoreType::CAS);
+  EXPECT_EQ(toBackingStoreString(BackingStoreType::CAS), "cas");
+  EXPECT_EQ(config->getCasConfig().useCase, "caf-testing");
+  EXPECT_EQ(config->getCasConfig().manifestType, "future-format");
+  EXPECT_EQ(config->getCasConfig().manifestDigest, "manifest");
+  EXPECT_EQ(config->getRepoSource(), "");
 }

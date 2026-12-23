@@ -14,7 +14,7 @@ exclude = ["BUCK"]
 name = "commits_git"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 fs-err = "3.3.2"
 futures = { version = "0.3.34", features = ["async-await", "std"], default-features = false }
@@ -35,4 +35,4 @@ sapling-refencode = { version = "0.1.0", path = "../../refencode" }
 sapling-spawn-ext = { version = "0.1.0", path = "../../spawn-ext" }
 sapling-storemodel = { version = "0.1.0", path = "../../storemodel" }
 sapling-types = { version = "0.1.0", path = "../../types" }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }

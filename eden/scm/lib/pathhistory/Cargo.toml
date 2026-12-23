@@ -14,20 +14,20 @@ exclude = ["BUCK"]
 name = "pathhistory"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 sapling-async-runtime = { version = "0.1.0", path = "../async-runtime" }
 sapling-dag = { version = "0.2.0", path = "../dag" }
 sapling-manifest-tree = { version = "0.1.0", path = "../manifest-tree" }
 sapling-sampling = { version = "0.1.0", path = "../sampling" }
 sapling-storemodel = { version = "0.1.0", path = "../storemodel" }
 sapling-types = { version = "0.1.0", path = "../types" }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 async-trait = "0.1.92"
 blob = { version = "0.1.0", path = "../blob" }
-ctor = "1.0.13"
+ctor = "1.0.15"
 sapling-dev-logger = { version = "0.1.0", path = "../dev-logger" }
 sapling-manifest = { version = "0.1.0", path = "../manifest" }
 sha1 = "0.11.0"
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }

@@ -8,7 +8,7 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 async_requests_types = { version = "0.1.0", path = "../types" }
 context = { version = "0.1.0", path = "../../../servers/slapi/slapi_server/context" }
@@ -23,7 +23,7 @@ sql_ext = { version = "0.1.0", path = "../../../common/rust/sql_ext" }
 fbinit = { version = "0.2.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 fbinit-tokio = { version = "0.1.2", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 mononoke_macros = { version = "0.1.0", path = "../../../common/mononoke_macros" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 
 [lints]
 workspace = true

@@ -179,10 +179,7 @@ folly::File fsOpen(folly::StringPiece fsType) {
 }
 
 folly::File fsMount(int fsFd, bool readOnly) {
-  unsigned int mountAttrs = MOUNT_ATTR_NOSUID;
-  if (!disablePrivHelperHardening()) {
-    mountAttrs |= MOUNT_ATTR_NODEV;
-  }
+  unsigned int mountAttrs = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
   if (readOnly) {
     mountAttrs |= MOUNT_ATTR_RDONLY;
   }
@@ -394,16 +391,6 @@ PrivHelperOwner resolvePrivHelperOwner(
     uid_t cliUid,
     gid_t cliGid) {
   if (realUid == 0) {
-    return {cliUid, cliGid};
-  }
-  if (disablePrivHelperHardening()) {
-    XLOGF(
-        WARN,
-        "Privhelper hardening disabled; using CLI owner {}/{} for caller {}/{}",
-        cliUid,
-        cliGid,
-        realUid,
-        realGid);
     return {cliUid, cliGid};
   }
   if (cliUid != realUid || cliGid != realGid) {
@@ -647,10 +634,7 @@ folly::File PrivHelperServer::fuseMount(
       fuseDev.fd());
 
   // Bind redirections inherit their source flags independently of this mount.
-  int mountFlags = MS_NOSUID;
-  if (!disablePrivHelperHardening()) {
-    mountFlags |= MS_NODEV;
-  }
+  int mountFlags = MS_NOSUID | MS_NODEV;
   if (readOnly) {
     mountFlags |= MS_RDONLY;
   }
@@ -921,10 +905,7 @@ void PrivHelperServer::nfsMount(
 
   mattrFlags |= NFS_MATTR_MNTFLAGS;
   // These are non-NFS specific and will be also passed directly to mount(2)
-  nfs_mattr_mntflags mountFlags = MNT_NOSUID;
-  if (!disablePrivHelperHardening()) {
-    mountFlags |= MNT_NODEV;
-  }
+  nfs_mattr_mntflags mountFlags = MNT_NOSUID | MNT_NODEV;
   if (options.readOnly) {
     mountFlags |= MNT_RDONLY;
   }
@@ -1014,10 +995,7 @@ void PrivHelperServer::nfsMount(
   auto mountOpts = makeLinuxNfsMountOptions(options);
 
   // Bind redirections inherit their source flags independently of this mount.
-  int mountFlags = MS_NOSUID;
-  if (!disablePrivHelperHardening()) {
-    mountFlags |= MS_NODEV;
-  }
+  int mountFlags = MS_NOSUID | MS_NODEV;
   if (options.readOnly) {
     mountFlags |= MS_RDONLY;
   }
@@ -1993,6 +1971,11 @@ void PrivHelperServer::run() {
 
   if (peerExited_) {
     if (const auto plan = prepareRestart()) {
+      // An NFS mount left in place reconnects to the relaunched daemon, whose
+      // nfsd socket has the same path, so the new daemon's stale mount check
+      // passes and it mounts on top; once that daemon stops, the old mount is
+      // left dead in the mount table.
+      cleanupMountPoints();
       if (launchRestart(*plan)) {
         return;
       }

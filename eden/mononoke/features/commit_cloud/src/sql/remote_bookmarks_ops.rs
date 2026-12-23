@@ -16,6 +16,7 @@ use sql_ext::mononoke_queries;
 use crate::ctx::CommitCloudContext;
 use crate::sql::common::UpdateWorkspaceNameArgs;
 use crate::sql::ops::Delete;
+use crate::sql::ops::Freshness;
 use crate::sql::ops::Get;
 use crate::sql::ops::GetAsMap;
 use crate::sql::ops::Insert;
@@ -42,6 +43,15 @@ mononoke_queries! {
         mysql("INSERT INTO `remotebookmarks` (`reponame`, `workspace`, `remote`,`name`, `node` ) VALUES ({reponame}, {workspace}, {remote}, {name}, {commit})")
         sqlite("INSERT INTO `remotebookmarks` (`reponame`, `workspace`, `remote`,`name`, `commit` ) VALUES ({reponame}, {workspace}, {remote}, {name}, {commit})")
     }
+    // Replaces a stored bookmark of the same name: a client can list a remote
+    // bookmark as updated without knowing that the workspace already has it.
+    write UpsertRemoteBookmark(reponame: String, workspace: String, remote: String, name: String, commit:  CloudChangesetId) {
+        none,
+        mysql("INSERT INTO `remotebookmarks` (`reponame`, `workspace`, `remote`,`name`, `node` ) VALUES ({reponame}, {workspace}, {remote}, {name}, {commit}) \
+        ON DUPLICATE KEY UPDATE `node` = VALUES(`node`)")
+        sqlite("INSERT INTO `remotebookmarks` (`reponame`, `workspace`, `remote`,`name`, `commit` ) VALUES ({reponame}, {workspace}, {remote}, {name}, {commit})
+        ON CONFLICT(`reponame`, `workspace`, `remote`, `name`) DO UPDATE SET `commit` = excluded.`commit`")
+    }
     write UpdateWorkspaceName( reponame: String, workspace: String, new_workspace: String) {
         none,
         "UPDATE remotebookmarks SET workspace = {new_workspace} WHERE workspace = {workspace} and reponame = {reponame}"
@@ -53,11 +63,12 @@ impl Get<WorkspaceRemoteBookmark> for SqlCommitCloud {
     async fn get(
         &self,
         ctx: &CoreContext,
+        freshness: Freshness,
         reponame: String,
         workspace: String,
     ) -> anyhow::Result<Vec<WorkspaceRemoteBookmark>> {
         let rows = GetRemoteBookmarks::query(
-            &self.connections.read_connection,
+            self.read_connection(freshness),
             ctx.sql_query_telemetry(),
             &reponame.clone(),
             &workspace,
@@ -118,6 +129,24 @@ impl Insert<WorkspaceRemoteBookmark> for SqlCommitCloud {
         .await?;
         Ok(txn)
     }
+}
+
+pub(crate) async fn upsert_remote_bookmark(
+    txn: Transaction,
+    reponame: String,
+    workspace: String,
+    data: WorkspaceRemoteBookmark,
+) -> anyhow::Result<Transaction> {
+    let (txn, _) = UpsertRemoteBookmark::query_with_transaction(
+        txn,
+        &reponame,
+        &workspace,
+        data.remote(),
+        data.name(),
+        data.commit(),
+    )
+    .await?;
+    Ok(txn)
 }
 
 #[async_trait]

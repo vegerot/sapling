@@ -857,12 +857,6 @@ size_t getNumberPendingFuseRequests(const EdenMount* mount) {
 }
 #endif // __linux__
 
-std::shared_ptr<folly::Executor> makeDiffWorkThreads(
-    std::shared_ptr<const EdenConfig>& edenConfig) {
-  return std::make_shared<UnboundedQueueExecutor>(
-      edenConfig->numDiffWorkThreads.getValue(), "DiffWorkThreadPool");
-}
-
 std::shared_ptr<folly::Executor> makePrefetchFilesV2Threads(
     bool usePrefetchExecutor,
     std::shared_ptr<const EdenConfig>& edenConfig) {
@@ -1204,12 +1198,6 @@ EdenServer::EdenServer(
       // the main thread.  The runServer() code will end up driving this
       // EventBase.
       mainEventBase_{folly::EventBaseManager::get()->getEventBase()},
-      structuredLogger_{
-          makeDefaultStructuredLogger<EdenStructuredLogger, EdenStatsPtr>(
-              edenConfig->scribeLogger.getValue(),
-              edenConfig->scribeCategory.getValue(),
-              sessionInfo,
-              edenStats.copy())},
       notificationsStructuredLogger_{
           makeDefaultStructuredLogger<EdenStructuredLogger, EdenStatsPtr>(
               edenConfig->scribeLogger.getValue(),
@@ -1250,7 +1238,6 @@ EdenServer::EdenServer(
           std::make_shared<UnixClock>(),
           std::make_shared<ProcessInfoCache>(
               makeProcessInfoReadConfig(*edenConfig)),
-          structuredLogger_,
           notificationsStructuredLogger_,
           errorLogger_,
           config_,
@@ -1289,7 +1276,11 @@ EdenServer::EdenServer(
       thriftUseResourcePools_{edenConfig->thriftUseResourcePools.getValue()},
       thriftUseSerialExecution_{
           edenConfig->thriftUseSerialExecution.getValue()},
-      diffWorkExecutor_{makeDiffWorkThreads(edenConfig)},
+      diffWorkerCount_{
+          std::max<uint64_t>(edenConfig->numDiffWorkThreads.getValue(), 1)},
+      diffWorkExecutor_{std::make_shared<UnboundedQueueExecutor>(
+          diffWorkerCount_,
+          "DiffWorkThreadPool")},
       thriftUsePrefetchExecutor_{
           edenConfig->thriftUsePrefetchExecutor.getValue()},
       prefetchFilesV2Executor_{
@@ -1816,13 +1807,22 @@ Future<TakeoverData> EdenServer::stopMountsForTakeover(
                       std::get_if<FuseChannelData>(&takeover.channelInfo);
                   auto nfsChannelInfo =
                       std::get_if<NfsChannelData>(&takeover.channelInfo);
-                  if (!fuseChannelInfo && !nfsChannelInfo) {
+                  auto fskitChannelInfo =
+                      std::get_if<FSKitChannelData>(&takeover.channelInfo);
+                  if (!fuseChannelInfo && !nfsChannelInfo &&
+                      !fskitChannelInfo) {
                     return std::nullopt;
                   }
                   auto& fd = fuseChannelInfo ? fuseChannelInfo->fd
-                                             : nfsChannelInfo->nfsdSocketFd;
+                      : nfsChannelInfo       ? nfsChannelInfo->nfsdSocketFd
+                                             : fskitChannelInfo->fd;
                   if (!fd) {
                     return std::nullopt;
+                  }
+                  if (fskitChannelInfo) {
+                    // The daemon never performed an OS mount for FSKIT
+                    // mounts, so privhelper has no state to transfer.
+                    return std::make_optional(std::move(takeover));
                   }
                   return self->serverState_->getPrivHelper()
                       ->takeoverShutdown(edenMount->getPath().view())
@@ -3009,23 +3009,30 @@ Future<Unit> EdenServer::performTakeoverStart(
     [[maybe_unused]] TakeoverData::MountInfo&& info) {
 #ifndef _WIN32
   auto mountPath = std::move(info.mountPath);
+  // The daemon never performed an OS mount for FSKIT mounts, so privhelper
+  // has no state to restore for them.
+  const bool isFsKit =
+      std::holds_alternative<FSKitChannelData>(info.channelInfo);
 
   auto future = completeTakeoverStart(edenMount, std::move(info));
-  return std::move(future).thenValue(
-      [this,
-       edenMount = std::move(edenMount),
-       mountPath = std::move(mountPath)](auto&&) mutable {
-        // Daemon-managed bind mounts are vestigial, but left in the privhelper
-        // protocol in case we change our mind.
-        std::vector<std::string> bindMounts;
-        return serverState_->getPrivHelper()
-            ->takeoverStartup(mountPath.view(), bindMounts)
-            .thenValue([edenMount = std::move(edenMount)](auto&&) {
-              if (auto* channel = edenMount->getFuseChannel()) {
-                channel->maybeSetFuseReadAhead();
-              }
-            });
-      });
+  return std::move(future).thenValue([this,
+                                      edenMount = std::move(edenMount),
+                                      mountPath = std::move(mountPath),
+                                      isFsKit](auto&&) mutable {
+    if (isFsKit) {
+      return folly::makeFuture();
+    }
+    // Daemon-managed bind mounts are vestigial, but left in the privhelper
+    // protocol in case we change our mind.
+    std::vector<std::string> bindMounts;
+    return serverState_->getPrivHelper()
+        ->takeoverStartup(mountPath.view(), bindMounts)
+        .thenValue([edenMount = std::move(edenMount)](auto&&) {
+          if (auto* channel = edenMount->getFuseChannel()) {
+            channel->maybeSetFuseReadAhead();
+          }
+        });
+  });
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -3040,6 +3047,9 @@ Future<Unit> EdenServer::completeTakeoverStart(
   } else if (
       auto nfsMountInfo = std::get_if<NfsChannelData>(&info.channelInfo)) {
     return edenMount->takeoverNfs(std::move(*nfsMountInfo));
+  } else if (
+      auto fskitMountInfo = std::get_if<FSKitChannelData>(&info.channelInfo)) {
+    return edenMount->takeoverFsKit(std::move(*fskitMountInfo));
   } else {
     return folly::makeFuture<Unit>(std::runtime_error(
         fmt::format(
@@ -3051,17 +3061,22 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
     std::unique_ptr<CheckoutConfig> initialConfig,
     bool readOnly,
     OverlayChecker::ProgressCallback&& progressCallback,
-    optional<TakeoverData::MountInfo>&& optionalTakeover) {
+    optional<TakeoverData::MountInfo>&& optionalTakeover,
+    bool quiet,
+    ObjectFetchContext::RequestInfo requestInfo) {
   folly::stop_watch<> mountStopWatch;
 
   const auto mountPath = initialConfig->getMountPath();
   std::shared_ptr<EdenMount> edenMount;
   try {
     auto bsType = toBackingStoreType(initialConfig->getRepoType());
-    XLOGF(
-        INFO,
-        "Creating backing store of type: {}",
-        toBackingStoreString(bsType));
+    const auto creatingMessage = fmt::format(
+        "Creating backing store of type: {}", toBackingStoreString(bsType));
+    if (quiet) {
+      XLOG(DBG4, creatingMessage);
+    } else {
+      XLOG(INFO, creatingMessage);
+    }
     auto backingStore =
         getBackingStore(bsType, initialConfig->getRepoSource(), *initialConfig);
 
@@ -3093,7 +3108,8 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
         std::move(journal),
         getStats().copy(),
         std::nullopt,
-        std::move(walkDetector));
+        std::move(walkDetector),
+        std::move(requestInfo));
   } catch (...) {
     // mountFinished() records the stop of a mount in mountPoints_. This one
     // never got there; if the path is there, it belongs to another mount.
@@ -3129,15 +3145,25 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
 
   // Now actually begin starting the mount point
   return std::move(initFuture)
-      .thenError([this, edenMount](folly::exception_wrapper ew) {
-        XLOGF(
-            ERR, "error initializing {}: {}", edenMount->getPath(), ew.what());
-        mountFinished(edenMount.get(), std::nullopt);
+      .thenError([this, edenMount, quiet](folly::exception_wrapper ew) {
+        const auto errorMessage = fmt::format(
+            "error initializing {}: {}", edenMount->getPath(), ew.what());
+        if (quiet) {
+          XLOG(DBG4, errorMessage);
+        } else {
+          XLOG(ERR, errorMessage);
+        }
+        mountFinished(
+            edenMount.get(),
+            std::nullopt,
+            /*fsChannelCompleted=*/false,
+            quiet);
         return makeImmediateFuture<folly::Unit>(std::move(ew));
       })
       .thenValue([this,
                   doTakeover = doTakeover,
                   readOnly,
+                  quiet,
                   edenMount,
                   mountStopWatch,
                   optionalTakeover =
@@ -3145,10 +3171,14 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
         return (optionalTakeover ? performTakeoverStart(
                                        edenMount, std::move(*optionalTakeover))
                                  : edenMount->startFsChannel(readOnly))
-            .thenError([this, edenMount](folly::exception_wrapper ew) {
+            .thenError([this, edenMount, quiet](folly::exception_wrapper ew) {
               // Call mountFinished() if an error occurred during FUSE
               // initialization.
-              mountFinished(edenMount.get(), std::nullopt);
+              mountFinished(
+                  edenMount.get(),
+                  std::nullopt,
+                  /*fsChannelCompleted=*/false,
+                  quiet);
               return makeFuture<folly::Unit>(std::move(ew));
             })
             .thenValue([edenMount, doTakeover = doTakeover, this](
@@ -3230,6 +3260,7 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
                       edenMount->getCheckoutConfig()->getRepoType(),
                       std::string{basename(
                           edenMount->getCheckoutConfig()->getRepoSource())},
+                      edenMount->getPath().asString(),
                       fsChannel ? fsChannel->getName() : "unknown",
                       std::move(fsTransportName),
                       doTakeover,
@@ -3239,7 +3270,9 @@ ImmediateFuture<std::shared_ptr<EdenMount>> EdenServer::mount(
                       edenMount->getOverlay()->hadCleanStartup(),
                       inodeCatalogType.has_value()
                           ? static_cast<int64_t>(inodeCatalogType.value())
-                          : 0});
+                          : 0,
+                      ObjectFetchContext::getClientCorrelator(
+                          edenMount->getMountRequestInfo().get())});
               return makeFuture(std::move(t));
             });
       });
@@ -3319,12 +3352,19 @@ folly::SemiFuture<Unit> EdenServer::unmount(
 void EdenServer::mountFinished(
     EdenMount* edenMount,
     std::optional<TakeoverData::MountInfo> takeover,
-    bool fsChannelCompleted) {
+    bool fsChannelCompleted,
+    bool quiet) {
   const auto& mountPath = edenMount->getPath();
   const auto stop = edenMount->getFsChannelStop();
   const std::string stopReason = stop ? std::string{stop->reason.name}
                                       : std::string{kMountFailedStopReason};
-  XLOGF(INFO, "mount point \"{}\" stopped ({})", mountPath, stopReason);
+  const auto stoppedMessage =
+      fmt::format("mount point \"{}\" stopped ({})", mountPath, stopReason);
+  if (quiet) {
+    XLOG(DBG4, stoppedMessage);
+  } else {
+    XLOG(INFO, stoppedMessage);
+  }
   recordCheckoutStop(
       mountPath,
       stopReason,
@@ -3587,7 +3627,7 @@ folly::coro::now_task<CheckoutResult> EdenServer::co_checkOutRevision(
        root,
        fetchContext = fetchContext.copy(),
        callerName = callerName.str(),
-       checkoutMode]() mutable -> folly::coro::Task<CheckoutResult> {
+       checkoutMode]() mutable -> folly::coro::movable_task<CheckoutResult> {
     co_return co_await mountHandle.getEdenMount().co_checkout(
         mountHandle.getRootInode(),
         root,
@@ -3610,7 +3650,16 @@ shared_ptr<BackingStore> EdenServer::getBackingStore(
     BackingStoreType type,
     StringPiece name,
     const CheckoutConfig& config) {
-  BackingStoreKey key{type, name.str()};
+  auto storeName = name.str();
+  if (type == BackingStoreType::CAS) {
+    const auto& casConfig = config.getCasConfig();
+    storeName = fmt::format(
+        "{}:{}:{}",
+        casConfig.manifestDigest,
+        casConfig.useCase,
+        casConfig.manifestType);
+  }
+  const auto key = std::make_pair(type, std::move(storeName));
   auto lockedStores = backingStores_.wlock();
   const auto it = lockedStores->find(key);
   if (it != lockedStores->end()) {
@@ -3679,11 +3728,14 @@ folly::SemiFuture<Unit> EdenServer::createThriftServer() {
   server_->setMaxRequests(edenConfig->thriftMaxRequests.getValue());
 
   // Set up the CPU worker threads
-  size_t thriftCpuThreads = edenConfig->thriftNumWorkers.getValue();
+  const auto thriftCpuThreads = edenConfig->thriftNumWorkers.getValue();
   if (!thriftUseResourcePools_) {
     server_->setNumCPUWorkerThreads(thriftCpuThreads);
+    // Thrift resolves zero to its default pool size.
+    thriftWorkerCount_ = server_->getNumCPUWorkerThreads();
   } else {
     server_->requireResourcePools();
+    thriftWorkerCount_ = thriftCpuThreads;
     auto executor = std::make_shared<folly::CPUThreadPoolExecutor>(
         std::make_pair(thriftCpuThreads, thriftCpuThreads),
         folly::CPUThreadPoolExecutor::makeThrottledLifoSemQueue(
@@ -3928,9 +3980,20 @@ std::optional<std::string> EdenServer::refuseTakeoverForRecoveryMounts(
       description);
 }
 
+void EdenServer::validateTakeoverCapabilities(uint64_t capabilities) {
+  const auto mountPoints = mountPoints_->rlock();
+  for (const auto& entry : *mountPoints) {
+    if (auto refusal =
+            entry.second.edenMount->getTakeoverRefusal(capabilities)) {
+      throw std::runtime_error(*refusal);
+    }
+  }
+}
+
 folly::Future<TakeoverData> EdenServer::startTakeoverShutdown(
     bool force,
-    bool onlyIfIdle) {
+    bool onlyIfIdle,
+    uint64_t capabilities) {
 #ifndef _WIN32
   {
     auto state = runningState_.rlock();
@@ -3945,7 +4008,7 @@ folly::Future<TakeoverData> EdenServer::startTakeoverShutdown(
   }
   auto config = serverState_->getEdenConfig();
   if (force || !config->takeoverWaitsForRequests.getValue()) {
-    return startTakeoverShutdownNow(force);
+    return startTakeoverShutdownNow(force, capabilities);
   }
   if (onlyIfIdle) {
     const auto window = config->takeoverRecentActivityWindow.getValue();
@@ -3989,7 +4052,7 @@ folly::Future<TakeoverData> EdenServer::startTakeoverShutdown(
   }
   return std::move(waited)
       .via(getMainEventBase())
-      .thenTry([this](folly::Try<folly::Unit>&& waited) {
+      .thenTry([this, capabilities](folly::Try<folly::Unit>&& waited) {
         --pendingTakeoverWaits_;
         if (waited.hasException<folly::OperationCancelled>()) {
           throw std::runtime_error(
@@ -3997,14 +4060,14 @@ folly::Future<TakeoverData> EdenServer::startTakeoverShutdown(
               "Thrift requests to finish");
         }
         waited.throwUnlessValue();
-        return startTakeoverShutdownNow(/*force=*/false);
+        return startTakeoverShutdownNow(/*force=*/false, capabilities);
       });
 #else
   NOT_IMPLEMENTED();
 #endif
 }
 
-folly::coro::Task<void> EdenServer::co_waitForInFlightRequests() {
+folly::coro::movable_task<void> EdenServer::co_waitForInFlightRequests() {
   const auto grace =
       serverState_->getEdenConfig()->takeoverRequestGrace.getValue();
   auto refuse =
@@ -4082,7 +4145,9 @@ folly::coro::Task<void> EdenServer::co_waitForInFlightRequests() {
       "takeover", "after_wait");
 }
 
-folly::Future<TakeoverData> EdenServer::startTakeoverShutdownNow(bool force) {
+folly::Future<TakeoverData> EdenServer::startTakeoverShutdownNow(
+    bool force,
+    uint64_t capabilities) {
 #ifndef _WIN32
   // Track how long the takeover send takes and whether it succeeds.
   folly::stop_watch<std::chrono::microseconds> takeoverSendWatch;
@@ -4131,6 +4196,12 @@ folly::Future<TakeoverData> EdenServer::startTakeoverShutdownNow(bool force) {
           // instance) to avoid this race requires EdenFS to being able to
           // gracefully handle failures and recover in these cases by restarting
           // several components after they have been already shutdown.
+        }
+        // A mount can start between validateTakeoverCapabilities() and here:
+        // an unforced takeover waits for requests in flight first.
+        if (auto refusal = mount->getTakeoverRefusal(capabilities)) {
+          serverState_->getStats()->increment(&TakeoverStats::sendFailure);
+          return makeFuture<TakeoverData>(std::runtime_error(*refusal));
         }
       }
     }
@@ -5526,10 +5597,14 @@ bool EdenServer::startCheckoutRecovery(
     return false;
   }
 
-  XLOGF(
-      INFO,
-      "Mount point {} is not currently mounted, attempting to remount.",
-      mountPath);
+  if (attempt->reported) {
+    XLOGF(DBG4, "Retrying to remount {}", mountPath);
+  } else {
+    XLOGF(
+        INFO,
+        "Mount point {} is not currently mounted, attempting to remount.",
+        mountPath);
+  }
 
   auto mountProtocol = EdenMount::resolveMountProtocol(
       *initialConfig, *serverState_->getEdenConfig());
@@ -5554,7 +5629,8 @@ bool EdenServer::startCheckoutRecovery(
        edenFsEventsLogger = serverState_->getEdenFsEventsLogger(),
        mountPath = mountPath,
        event = std::move(event),
-       stoppedAt = attempt->stoppedAt]() mutable {
+       stoppedAt = attempt->stoppedAt,
+       reported = attempt->reported]() mutable {
         // A graceful restart may have started since this attempt was queued.
         if (!beginRecoveryMount(mountPath)) {
           cancelCheckoutRecovery(mountPath);
@@ -5568,49 +5644,75 @@ bool EdenServer::startCheckoutRecovery(
         getStats()->increment(&CheckoutRecoveryStats::attempt);
         folly::stop_watch<> stopWatch;
         return makeImmediateFutureWith([&] {
-                 return mount(std::move(initialConfig), /*readOnly=*/false);
+                 return mount(
+                     std::move(initialConfig),
+                     /*readOnly=*/false,
+                     [](auto) {},
+                     /*optionalTakeover=*/std::nullopt,
+                     /*quiet=*/reported);
                })
             .thenTry([this,
                       mountPath,
                       edenFsEventsLogger,
                       event = std::move(event),
                       stoppedAt,
+                      reported,
                       stopWatch](
                          folly::Try<std::shared_ptr<EdenMount>>&&
                              result) mutable {
               endRecoveryMount(mountPath);
               bool success = result.hasValue();
+              auto outcome = CheckoutRecoveryOutcome::Remounted;
+              if (!success) {
+                outcome = serverState_->getEdenConfig()
+                              ->recoveryKeepsRetrying.getValue() &&
+                        isRetryableBackingStoreError(result.exception())
+                    ? CheckoutRecoveryOutcome::RetryableFailure
+                    : CheckoutRecoveryOutcome::Failed;
+              }
               // End the attempt before counting it: a channel stop seen
               // after the count must be judged as a flap, not as part of
               // this attempt.
-              const bool gaveUp = endCheckoutRecovery(mountPath, success);
+              const auto ended = endCheckoutRecovery(mountPath, outcome);
               getStats()->increment(
                   success ? &CheckoutRecoveryStats::success
                           : &CheckoutRecoveryStats::failure);
-              event.gave_up = gaveUp;
-              if (gaveUp) {
+              event.gave_up = ended.gaveUp;
+              if (ended.gaveUp) {
                 getStats()->increment(&CheckoutRecoveryStats::gaveUp);
                 XLOGF(
                     WARN,
                     "Giving up recovering {} after {} failed attempts",
                     mountPath,
-                    kMaxCheckoutRecoveryAttempts);
+                    event.attempt);
+              } else if (ended.report) {
+                getStats()->increment(&CheckoutRecoveryStats::keepsRetrying);
+                XLOGF(
+                    WARN,
+                    "Recovery of {} failed {} times with an error that may clear by itself; retrying it until it remounts",
+                    mountPath,
+                    event.attempt);
+              }
+              if (ended.report) {
                 // A remounted checkout is recorded by the recovery event
-                // alone. Only one recovery gave up on is still an outage of
-                // the user.
-                edenFsEventsLogger->logEvent(
-                    EdenMountHealthIssue{
-                        std::string{recoveryOutcomeSource(event.trigger)},
-                        std::string{edenMountHealthIssueReasonString(
-                            EdenMountHealthIssueReason::
-                                DaemonRunningCheckoutNotMounted)},
-                        mountPath.asString(),
-                        mountPath.asString(),
-                        "configured_checkout",
-                        event.repo_source,
-                        event.stop_reason,
-                        /*attempted_repair=*/true,
-                        /*success=*/false});
+                // alone. One that failed kMaxCheckoutRecoveryAttempts times
+                // is an outage of the user, reported once even while
+                // recovery keeps retrying it.
+                EdenMountHealthIssue issue{
+                    std::string{recoveryOutcomeSource(event.trigger)},
+                    std::string{edenMountHealthIssueReasonString(
+                        EdenMountHealthIssueReason::
+                            DaemonRunningCheckoutNotMounted)},
+                    mountPath.asString(),
+                    mountPath.asString(),
+                    "configured_checkout",
+                    event.repo_source,
+                    event.stop_reason,
+                    /*attempted_repair=*/true,
+                    /*success=*/false};
+                issue.cause_detail = folly::toJson(
+                    folly::dynamic::object("keeps_retrying", !ended.gaveUp));
+                edenFsEventsLogger->logEvent(issue);
               }
               event.success = success;
               if (success) {
@@ -5628,7 +5730,11 @@ bool EdenServer::startCheckoutRecovery(
                         std::chrono::steady_clock::now() - *stoppedAt)
                         .count();
               }
-              edenFsEventsLogger->logEvent(event);
+              // After the report, only the attempt that ends the outage is
+              // logged, not each failed retry.
+              if (!reported || success || ended.gaveUp) {
+                edenFsEventsLogger->logEvent(event);
+              }
               if (success) {
                 XLOGF(
                     DBG3,
@@ -5640,7 +5746,11 @@ bool EdenServer::startCheckoutRecovery(
                     "Failed to remount {}: {}\n",
                     mountPath.value(),
                     result.exception().what());
-                XLOG(ERR, errorMessage);
+                if (reported && !ended.gaveUp) {
+                  XLOG(DBG4, errorMessage);
+                } else {
+                  XLOG(ERR, errorMessage);
+                }
                 return makeImmediateFuture<Unit>(std::move(result).exception());
               }
             })
@@ -5663,7 +5773,8 @@ EdenServer::beginCheckoutRecovery(const AbsolutePath& mountPath) {
       state.failedAttempts + 1,
       state.stopReason,
       state.stopReason.empty() ? std::nullopt
-                               : std::make_optional(state.stoppedAt)};
+                               : std::make_optional(state.stoppedAt),
+      /*reported=*/state.failedAttempts >= kMaxCheckoutRecoveryAttempts};
 }
 
 void EdenServer::addCheckoutFlap(
@@ -5706,13 +5817,13 @@ void EdenServer::recordCheckoutStop(
   state.stoppedAt = stoppedAt;
 }
 
-bool EdenServer::endCheckoutRecovery(
+EdenServer::CheckoutRecoveryResult EdenServer::endCheckoutRecovery(
     const AbsolutePath& mountPath,
-    bool success) {
+    CheckoutRecoveryOutcome outcome) {
   auto states = checkoutRecoveryStates_.wlock();
   auto it = states->try_emplace(mountPath).first;
   auto& state = it->second;
-  if (success) {
+  if (outcome == CheckoutRecoveryOutcome::Remounted) {
     // Only the flap count outlives a successful recovery.
     CheckoutRecoveryState recovered;
     recovered.flaps = state.flaps;
@@ -5726,29 +5837,33 @@ bool EdenServer::endCheckoutRecovery(
       recovered.recoveredAt = std::chrono::steady_clock::now();
     }
     state = std::move(recovered);
-    return false;
+    return {};
   }
   if (state.resetRequested) {
     // Mounted some other way while this attempt ran, so its failure (usually
     // "already mounted") does not count.
     if (!state.stoppedDuringRecovery) {
       states->erase(it);
-      return false;
+      return {};
     }
     // That mount's channel already stopped again: keep the new outage.
     CheckoutRecoveryState newOutage;
     newOutage.stopReason = std::move(state.stopReason);
     newOutage.stoppedAt = state.stoppedAt;
     state = std::move(newOutage);
-    return false;
+    return {};
   }
   state.inFlight = false;
   ++state.failedAttempts;
-  if (state.failedAttempts >= kMaxCheckoutRecoveryAttempts) {
+  // Every failure counts, and the outage is reported once. From then on, a
+  // failure that may clear by itself is retried; any other gives up.
+  if (state.failedAttempts >= kMaxCheckoutRecoveryAttempts &&
+      outcome != CheckoutRecoveryOutcome::RetryableFailure) {
     state.gaveUp = true;
-    return true;
   }
-  return false;
+  return {
+      .report = state.failedAttempts == kMaxCheckoutRecoveryAttempts,
+      .gaveUp = state.gaveUp};
 }
 
 void EdenServer::cancelCheckoutRecovery(const AbsolutePath& mountPath) {
@@ -5765,7 +5880,7 @@ void EdenServer::cancelCheckoutRecovery(const AbsolutePath& mountPath) {
   }
   // Mounted some other way while this attempt was queued, which
   // endCheckoutRecovery() does not count as a failure.
-  endCheckoutRecovery(mountPath, /*success=*/false);
+  endCheckoutRecovery(mountPath, CheckoutRecoveryOutcome::Failed);
 }
 
 void EdenServer::resetCheckoutRecovery(const AbsolutePath& mountPath) {

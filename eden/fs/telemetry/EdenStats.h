@@ -49,6 +49,7 @@ struct CgroupFileCacheStats;
 struct CheckoutRecoveryStats;
 struct MountHealthCheckStats;
 struct ConfigManagerStats;
+struct FSKitStats;
 struct FakeStats;
 
 class EdenStats : public RefCounted {
@@ -113,6 +114,7 @@ class EdenStats : public RefCounted {
   ThreadLocal<CheckoutRecoveryStats> checkoutRecoveryStats_;
   ThreadLocal<MountHealthCheckStats> mountHealthCheckStats_;
   ThreadLocal<ConfigManagerStats> configManagerStats_;
+  ThreadLocal<FSKitStats> fskitStats_;
   ThreadLocal<FakeStats> fakeStats_;
 };
 
@@ -240,6 +242,11 @@ template <>
 inline ConfigManagerStats&
 EdenStats::getStatsForCurrentThread<ConfigManagerStats>() {
   return *configManagerStats_.get();
+}
+
+template <>
+inline FSKitStats& EdenStats::getStatsForCurrentThread<FSKitStats>() {
+  return *fskitStats_.get();
 }
 
 template <>
@@ -904,6 +911,9 @@ struct CheckoutRecoveryStats : StatsGroup<CheckoutRecoveryStats> {
   Counter success{"checkout_recovery.success"};
   Counter failure{"checkout_recovery.failure"};
   Counter gaveUp{"checkout_recovery.gave_up"};
+  // Checkouts reported after failing to remount whose recovery keeps retrying
+  // them, as the error may clear by itself.
+  Counter keepsRetrying{"checkout_recovery.keeps_retrying"};
   Counter notServed{"checkout_recovery.not_served"};
   Counter flapLimited{"checkout_recovery.flap_limited"};
   // Not-served checkouts left alone because their SNAPSHOT is gone, counted
@@ -956,6 +966,22 @@ struct ConfigManagerStats : StatsGroup<ConfigManagerStats> {
   Counter failure{"config_manager.failure"};
   Counter slow{"config_manager.slow"};
   Duration run{"config_manager.run_us"};
+};
+
+/**
+ * Requests that FSKit mounts serve over the RPC channel (see FSKitRpcChannel).
+ */
+struct FSKitStats : StatsGroup<FSKitStats> {
+  // How long a task waited in the RPC dispatch queue for a thread: a request,
+  // or a step of one that waited on a fetch.
+  Counter rpcQueueWait{"fskit.rpc.queue_us"};
+  // Times the RPC reader stopped reading because the request limit was
+  // reached (fschannel:max-inflight-requests).
+  Counter rpcInflightLimitWaits{"fskit.rpc.inflight_limit_waits"};
+  // RPC requests whose result was ready when their handler returned, and
+  // those whose result was not.
+  Counter rpcDispatchImmediate{"fskit.rpc.dispatch_immediate"};
+  Counter rpcDispatchDeferred{"fskit.rpc.dispatch_deferred"};
 };
 
 /*

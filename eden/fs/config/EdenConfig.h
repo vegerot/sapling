@@ -65,6 +65,24 @@ constexpr RelativePathPiece kStateDirDynamicConfigPath{
  * this class. ConfigurationSettings require a key to identify the setting
  * in configuration files. For example, "core:edenDirectory".
  */
+/**
+ * The tree cache's byte budget is split evenly across its shards. A tree
+ * larger than its shard's slice cannot stay cached: while it is among the few
+ * entries the shard keeps as its floor, every insert into that shard evicts
+ * everything else, and once pushed out of the floor it is re-fetched on the
+ * next lookup. The defaults keep a slice that holds the largest tree fbsource
+ * admits: pushes may not grow a directory past 100,000 entries, and one
+ * already over that may grow to 125,000; at about 171 bytes per entry as
+ * measured on a 79,868-entry directory, budgeted here at 200.
+ */
+constexpr size_t kTreeCacheLargestTreeBytes = 125'000 * 200;
+constexpr size_t kTreeCacheDefaultBytes = 128 * 1024 * 1024;
+constexpr uint64_t kTreeCacheDefaultShards = 4;
+static_assert(
+    kTreeCacheDefaultBytes / kTreeCacheDefaultShards >=
+        kTreeCacheLargestTreeBytes,
+    "a tree at fbsource's directory-size limit must fit one tree cache shard");
+
 class EdenConfig : private ConfigSettingManager {
  public:
   using SourceVector = std::vector<std::shared_ptr<ConfigSource>>;
@@ -101,6 +119,11 @@ class EdenConfig : private ConfigSettingManager {
    * thrift-serialized.
    */
   EdenConfigData toThriftConfigData() const;
+
+  /** Returns the selected dynamic config path in Thrift format. */
+  std::string getDynamicConfigPath() const {
+    return toSourcePath(ConfigSourceType::Dynamic);
+  }
 
   /** Get the path to client certificate. */
   const std::optional<AbsolutePath> getClientCertificate() const;
@@ -537,6 +560,19 @@ class EdenConfig : private ConfigSettingManager {
   ConfigSetting<std::string> configManagerLocalCfgrRoot{
       "config:config-manager-local-cfgr-root",
       "",
+      this};
+
+  /**
+   * If true, `DynamicConfigSource` reads the dynamic config from the EdenFS
+   * state directory when the config manager is in write mode and that file
+   * exists.
+   *
+   * Only the probe config supplies this setting. It combines the system config,
+   * the etc eden file, and the user config (`~/.edenrc` by default).
+   */
+  ConfigSetting<bool> edenConfigReadStateDir{
+      "config:edenconfig-read-state-dir",
+      false,
       this};
 
   // [thrift]
@@ -1005,6 +1041,18 @@ class EdenConfig : private ConfigSettingManager {
       this};
 
   /**
+   * Unmount recovery reports a checkout after three failed remounts whatever
+   * the error. When set, it then keeps retrying a checkout whose remounts fail
+   * with a backing store error that may clear by itself (a network or client
+   * certificate failure) instead of giving up. When not set, it gives up after
+   * three failures of any kind.
+   */
+  ConfigSetting<bool> recoveryKeepsRetrying{
+      "mount:recovery-keeps-retrying",
+      true,
+      this};
+
+  /**
    * Have the mount health check confirm that a checkout is still mounted with
    * statx(2) on its root, which takes no mount-namespace lock, instead of
    * reading the kernel mount table. It falls back to the mount table when the
@@ -1215,6 +1263,17 @@ class EdenConfig : private ConfigSettingManager {
       this};
 
   /**
+   * Count outstanding FUSE requests in an atomic, so that dispatching and
+   * finishing a request take the channel's state lock only when the request
+   * could be the last one. Off, requests are counted under that lock. Read when
+   * a mount's FUSE channel is created.
+   */
+  ConfigSetting<bool> experimentalFuseAtomicRequestCount{
+      "experimental:fuse-atomic-request-count",
+      true,
+      this};
+
+  /**
    * RE2 regex pattern matched against the Linux kernel release string
    * (`uname -r`) where Eden may negotiate FUSE io_uring when
    * fuse:use-io-uring is enabled. Defaults to fbk 6.13 kernels, where Eden's
@@ -1303,7 +1362,7 @@ class EdenConfig : private ConfigSettingManager {
   /**
    * On macOS, ._ (AppleDouble) are sprinkled all over the place. Enabling this
    * allows these file to be created. When disabled, the AppleDouble files
-   * won't be created.
+   * won't be created. FSKit mounts also depend on this config.
    */
   ConfigSetting<bool> allowAppleDouble{"nfs:allow-apple-double", true, this};
 
@@ -1399,6 +1458,30 @@ class EdenConfig : private ConfigSettingManager {
   ConfigSetting<std::optional<uint32_t>> nfsDirectoryReadSize{
       "nfs:dir-read-size",
       std::nullopt,
+      this};
+
+  /**
+   * ========== MACOS ONLY ==========
+   *
+   * How long the FSKit extension may leave a completeInvalidations() fence
+   * unacknowledged, or accept no bytes of a frame EdenFS is sending, before
+   * EdenFS disconnects its native RPC session. An expired fence fails with
+   * ETIMEDOUT. Zero disables these deadlines.
+   */
+  ConfigSetting<std::chrono::nanoseconds> fskitRpcPeerTimeout{
+      "fskit:rpc-peer-timeout",
+      std::chrono::minutes(1),
+      this};
+
+  /**
+   * ========== MACOS ONLY ==========
+   *
+   * The number of FSKit dispatcher threads to spawn for each mount. A request
+   * holds one until its result is ready or pending.
+   */
+  ConfigSetting<int32_t> fskitNumDispatcherThreads{
+      "fskit:num-dispatcher-threads",
+      16,
       this};
 
   /**
@@ -1695,6 +1778,17 @@ class EdenConfig : private ConfigSettingManager {
       std::chrono::seconds{1},
       this};
 
+  /**
+   * Whether removing a directory that a ProjFS notification found missing on
+   * disk or replaced by a file, such as the old path of a renamed directory,
+   * journals the removal of everything that the overlay has under it. When
+   * false, only the removal of the directory itself is journaled.
+   */
+  ConfigSetting<bool> prjfsJournalRemovedChildren{
+      "prjfs:journal-removed-children",
+      false,
+      this};
+
   // [fschannel]
 
   /**
@@ -1713,6 +1807,9 @@ class EdenConfig : private ConfigSettingManager {
    * When set to 0, no limit is enforced and no logging will occur.
    * Defaults to 10× CPU count on macOS (~100 on typical Macs), 0 (disabled)
    * on other platforms.
+   * FSKit stops reading requests at the limit, as FUSE does, and always has
+   * one: a value under 80, zero included, means 80, because a session that
+   * stops reading also stops reading the acknowledgements of invalidations.
    */
   ConfigSetting<uint64_t> maxFsChannelInflightRequests{
       "fschannel:max-inflight-requests",
@@ -2236,6 +2333,39 @@ class EdenConfig : private ConfigSettingManager {
       false,
       this};
 
+  // [cas]
+
+  /** Allow an embedded CAS client when local CASd is unavailable. */
+  ConfigSetting<bool> casUseEmbeddedFallback{
+      "cas:use-embedded-fallback",
+      true,
+      this};
+
+  /**
+   * Thread count for Eden's remote CAS fetch pool and each embedded CAS
+   * download, large-download and upload pool. Cache lookups stay on the
+   * calling thread.
+   *
+   * Fetch/RPC defaults were benchmarked on devvm19646: 96 logical CPUs,
+   * about 236 GiB usable RAM.
+   * https://www.internalfb.com/intern/paste/P2677973671/
+   * More benchmarks are needed per host/environment.
+   */
+  ConfigSetting<uint32_t> casFetchExecutorThreads{
+      "cas:fetch-executor-threads",
+      16,
+      this};
+
+  /**
+   * Number of bare Thrift connections to the local CASd client.
+   *
+   * Fetch/RPC defaults were benchmarked on devvm19646: 96 logical CPUs,
+   * about 236 GiB usable RAM.
+   * https://www.internalfb.com/intern/paste/P2677973671/
+   * More benchmarks are needed per host/environment.
+   */
+  ConfigSetting<uint32_t> casdConnections{"cas:casd-connections", 4, this};
+
   // [blobcache]
 
   /**
@@ -2274,13 +2404,15 @@ class EdenConfig : private ConfigSettingManager {
       this};
 
   /**
-   * Number of bytes worth of data to keep in memory. The budget must exceed
-   * the largest tree by a comfortable margin, or a repeated walk of a working
-   * set just larger than the budget misses on every lookup.
+   * Number of bytes worth of trees to keep in memory, for the whole daemon
+   * (all mounts share one tree cache), split evenly across treecache:shards.
+   * Each shard's slice must exceed the largest tree by a comfortable margin,
+   * or a repeated walk of a working set just larger than the slice misses on
+   * every lookup.
    */
   ConfigSetting<size_t> inMemoryTreeCacheSize{
       "treecache:cache-size",
-      128 * 1024 * 1024,
+      kTreeCacheDefaultBytes,
       this};
 
   /**
@@ -2294,10 +2426,17 @@ class EdenConfig : private ConfigSettingManager {
 
   /**
    * Number of shards for the tree cache. Higher number means lower lock
-   * contention, but the byte budget and minimum-items floor are split per
-   * shard, so a tree larger than its shard's slice cannot stay cached.
+   * contention, but the byte budget (cache-size, for the whole daemon) and the
+   * minimum-items floor are split evenly across shards. Each shard's slice
+   * must comfortably exceed the largest tree, about 171 bytes per directory
+   * entry with fbsource admitting up to 125,000 entries per directory, or
+   * every insert into that tree's shard evicts the rest of the shard down to
+   * its floor, and the tree itself once it leaves the floor.
    */
-  ConfigSetting<uint64_t> treeCacheShards{"treecache:shards", 1, this};
+  ConfigSetting<uint64_t> treeCacheShards{
+      "treecache:shards",
+      kTreeCacheDefaultShards,
+      this};
 
   /**
    * Whether glob and prefetch requests bypass the in-memory tree cache and

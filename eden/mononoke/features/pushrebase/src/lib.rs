@@ -272,6 +272,11 @@ pub enum PushrebaseError {
     ManifestNotDerived(ChangesetId),
     #[error("stack changes {paths} paths, over the limit of {max_paths}")]
     TooManyPaths { paths: usize, max_paths: usize },
+    #[error("pushrebase supports at most two parents, but {changeset_id} has {parents}")]
+    TooManyParents {
+        changeset_id: ChangesetId,
+        parents: usize,
+    },
     #[error(transparent)]
     Error(#[from] Error),
 }
@@ -1941,11 +1946,12 @@ async fn check_filenodes_backfilled(
     head: &ChangesetId,
     limit: u64,
 ) -> Result<(), Error> {
+    // A FROZEN type is never derived, so it has no backfill to wait for.
     let derives_filenodes = repo
         .repo_derived_data()
         .active_config()
-        .types
-        .contains(&DerivableType::FileNodes);
+        .derived_types()
+        .any(|derivable_type| derivable_type == DerivableType::FileNodes);
 
     if !derives_filenodes {
         // Repo doesn't have filenodes derivation enabled, so no need to check
@@ -3280,29 +3286,31 @@ async fn find_changed_files_with(
         ),
     };
 
-    let file_changes =
-        try_join_all(changesets.iter().map(|bcs| async {
-            let id = bcs.get_changeset_id();
-            let parents: Vec<_> = bcs.parents().collect();
-            match *parents {
-                [] | [_] => Ok(extract_conflict_files_from_bonsai_changeset(bcs)),
-                [p0, p1] => match (ids.get(&p0), ids.get(&p1)) {
-                    (Some(_), Some(_)) => Ok(extract_conflict_files_from_bonsai_changeset(bcs)),
-                    (Some(parent), None) | (None, Some(parent)) => {
-                        if use_content_manifests {
-                            find_changed_files_between_root_manifests(ctx, repo, id, *parent).await
-                        } else {
-                            find_changed_files_between_manifests(ctx, repo, id, *parent).await
-                        }
+    let file_changes = try_join_all(changesets.iter().map(|bcs| async {
+        let id = bcs.get_changeset_id();
+        let parents: Vec<_> = bcs.parents().collect();
+        match *parents {
+            [] | [_] => Ok(extract_conflict_files_from_bonsai_changeset(bcs)),
+            [p0, p1] => match (ids.get(&p0), ids.get(&p1)) {
+                (Some(_), Some(_)) => Ok(extract_conflict_files_from_bonsai_changeset(bcs)),
+                (Some(parent), None) | (None, Some(parent)) => {
+                    if use_content_manifests {
+                        find_changed_files_between_root_manifests(ctx, repo, id, *parent).await
+                    } else {
+                        find_changed_files_between_manifests(ctx, repo, id, *parent).await
                     }
-                    (None, None) => panic!(
-                        "`range_stream` produced invalid result for: ({descendant}, {ancestor})",
-                    ),
-                },
-                _ => panic!("pushrebase supports only two parents"),
-            }
-        }))
-        .await?;
+                }
+                (None, None) => Err(PushrebaseError::Error(anyhow!(
+                    "`range_stream` produced invalid result for: ({descendant}, {ancestor})",
+                ))),
+            },
+            _ => Err(PushrebaseError::TooManyParents {
+                changeset_id: id,
+                parents: parents.len(),
+            }),
+        }
+    }))
+    .await?;
 
     let mut changed_files = file_changes
         .into_iter()

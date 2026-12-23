@@ -71,7 +71,7 @@ std::string makeDotEdenConfig(EdenMount& mount) {
 } // namespace
 
 PrjfsDispatcherImpl::PrjfsDispatcherImpl(EdenMount* mount)
-    : PrjfsDispatcher(mount->getStats().copy()),
+    : PrjfsDispatcher(mount->getStats().copy(), mount->getMountRequestInfo()),
       mount_{mount},
       dotEdenConfig_{makeDotEdenConfig(*mount)},
       symlinksEnabled_{true} {}
@@ -252,7 +252,7 @@ PrjfsDispatcherImpl::resolveSymlinkPath(
           .semi()};
 }
 
-folly::coro::Task<std::variant<AbsolutePath, RelativePath>>
+folly::coro::movable_task<std::variant<AbsolutePath, RelativePath>>
 PrjfsDispatcherImpl::co_resolveSymlinkPath(
     RelativePath path,
     ObjectFetchContextPtr context,
@@ -385,7 +385,8 @@ ImmediateFuture<bool> PrjfsDispatcherImpl::isFinalSymlinkPathDirectory(
                              .semi()};
 }
 
-folly::coro::Task<bool> PrjfsDispatcherImpl::co_isFinalSymlinkPathDirectory(
+folly::coro::movable_task<bool>
+PrjfsDispatcherImpl::co_isFinalSymlinkPathDirectory(
     RelativePath symlink,
     std::string targetString,
     ObjectFetchContextPtr context,
@@ -844,6 +845,15 @@ ImmediateFuture<folly::Unit> fileNotificationImpl(
     std::chrono::steady_clock::time_point receivedAt,
     const ObjectFetchContextPtr& context);
 
+/**
+ * ProjFS can report the removal of a whole directory with a single
+ * notification, so the removal of what is under it has to be journaled along
+ * with the removal of the directory itself.
+ */
+bool journalRemovedChildren(const EdenMount& mount) {
+  return mount.getEdenConfig()->prjfsJournalRemovedChildren.getValue();
+}
+
 ImmediateFuture<folly::Unit> handleNotPresentFileNotification(
     const EdenMount& mount,
     RelativePath path,
@@ -897,11 +907,15 @@ ImmediateFuture<folly::Unit> handleNotPresentFileNotification(
 
         // Let's now remove the entire hierarchy.
         return createDirInode(mount, dirname.copy(), context)
-            .thenValue([basename = basename.copy(), context = context.copy()](
-                           const TreeInodePtr treeInode) {
-              return treeInode->removeRecursively(
-                  basename, InvalidationRequired::No, context);
-            })
+            .thenValue(
+                [&mount, basename = basename.copy(), context = context.copy()](
+                    const TreeInodePtr treeInode) {
+                  return treeInode->removeRecursively(
+                      basename,
+                      InvalidationRequired::No,
+                      context,
+                      journalRemovedChildren(mount));
+                })
             .thenValue([&mount,
                         context = context.copy(),
                         path = std::move(path),
@@ -1102,7 +1116,10 @@ ImmediateFuture<folly::Unit> handleMaterializedFileNotification(
                       // disk, let's remove it and create the file.
                       return treeInode
                           ->removeRecursively(
-                              basename, InvalidationRequired::No, context)
+                              basename,
+                              InvalidationRequired::No,
+                              context,
+                              journalRemovedChildren(mount))
                           .thenTry(
                               [diskStateType,
                                symlinkTarget,

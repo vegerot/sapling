@@ -64,12 +64,66 @@ three size limits. The mount fails when this exchange cannot complete.
 ## Session core
 
 `FSKitRpcChannel` owns one connected stream socket, a single framing reader,
-and a bounded 64-slot executor with sixteen dispatch workers, the same count
-as FuseChannel. Replies are written under one lock and may complete out of
-request order. A valid opcode that the channel does not serve returns
-`EOPNOTSUPP`. Malformed frames close the session.
+and `fskit:num-dispatcher-threads` dispatch workers (16 by default, as for
+FUSE). Once
+`fschannel:max-inflight-requests` requests (80 or more) are unanswered, it
+holds the next request it reads and reads nothing behind it until one of them
+finishes. A request that waits on a fetch holds no worker. Its reply is
+written from a continuation. Replies are written under one lock and may
+complete out of request order. A valid opcode that the channel does not serve
+returns `EOPNOTSUPP`. Malformed frames close the session.
 
 The Swift `FSKitRpcClient` performs the Hello exchange during connection,
 matches replies by request ID, uses a 120-second default timeout, and wakes all
 pending callers on disconnect. The channel and client remain unreachable from
 mount configuration at this stage.
+
+## Invalidations
+
+The daemon assigns a monotonically increasing sequence to each inode or entry
+invalidation and sends ordered notification batches promptly from a dedicated
+flush thread — delivery latency is the extension's cache-staleness window, so
+batches do not wait for a `completeInvalidations()` fence. The extension processes
+those batches on one serial queue and sends the highest-contiguous-sequence ACK
+only after `setCacheState` has completed for every affected live item. The
+action is `.invalidate` for a directory or a regular file and `.revoke` for any
+other item.
+`completeInvalidations()` waits for that ACK, and a disconnect fails outstanding
+fences rather than treating unsent or unobserved invalidations as complete. A
+fence left unacknowledged for `fskit:rpc-peer-timeout` (one minute by default)
+fails with `ETIMEDOUT` and disconnects the session; otherwise a wedged
+extension would hang checkout and takeover indefinitely. The same timeout
+bounds each daemon send: a peer that accepts no bytes of a reply or
+notification for that long is disconnected, which fails outstanding fences.
+
+## Graceful takeover
+
+The extension takes no part in a graceful restart, and the RPC protocol has no
+message for one. The daemons negotiate FSKit takeover in their takeover
+capability exchange, and a receiving daemon without it is refused before
+shutdown begins.
+
+The old daemon's reader stops before the first byte of a frame. It looks for
+the stop before every frame, so an extension that keeps sending cannot keep it
+reading. A frame whose first byte it has read is read in full and served by the
+old daemon. The old daemon then fails the invalidation fences that wait, and
+every later fence at once, because their ACKs go to the receiving daemon;
+invalidations are still sent. It waits for the requests it read, with no
+deadline, sends the invalidations that are queued, stops its invalidation queue
+and writes nothing more. It transfers the still-connected socket with the RPC
+version, the negotiated feature bits and size limits, the bytes its reader
+received and did not read (whole frames, the start of a frame, or both), and
+three invalidation sequence numbers: the next one, the last one sent and the
+highest one acknowledged.
+
+The receiving daemon, or the old daemon itself after a takeover fails, reads
+those bytes first and then the socket, and numbers its invalidations on from
+the next sequence. It accepts the ACK of a batch that the old daemon sent. So
+the extension sees one contiguous sequence, and each request is answered once:
+by the old daemon if it read the request's first byte, otherwise by the
+receiving one. A session that the old daemon saw end before the transfer, at
+the end of the stream or in a read or a write that failed, is not handed over:
+it ends in the old daemon. Otherwise, when the extension closes the socket
+after the reader has stopped, the receiving daemon finds the end of the stream
+and ends the session. The daemon sends no invalidation batch ahead of its Hello
+response.

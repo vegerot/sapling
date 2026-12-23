@@ -22,8 +22,8 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         Folly::folly_executors_global_executor
         Folly::folly_executors_manual_executor
         Folly::folly_io_iobuf
-        Folly::folly_test_test_utils
         Folly::folly_testing_test_util
+        Folly::folly_testing_test_utils
         Folly::folly_varint
         eden_fs_config
         eden_fs_model_testutil
@@ -63,10 +63,12 @@ eden_add_test(eden_fs_store_test
     ${LIBGMOCK_LIBRARIES}
     ${RE2_LIBRARY}
     Folly::folly_coro_gtest_helpers
+    Folly::folly_coro_invoke
+    Folly::folly_coro_task
     Folly::folly_executors_global_executor
     Folly::folly_executors_manual_executor
     Folly::folly_logging_logging
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_config
     eden_fs_journal
     eden_fs_model
@@ -80,6 +82,7 @@ eden_add_test(eden_fs_store_test
     eden_fs_testharness_logging_fetch_context
     eden_fs_testharness_stored_object
     eden_fs_testharness_test_util
+    eden_fs_utils_root_path_matcher
     eden_fs_utils_source_location
     eden_fs_utils_static_assert
     eden_service_thrift_cpp

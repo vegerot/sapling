@@ -16,17 +16,18 @@ name = "backingstore"
 crate-type = ["lib", "staticlib"]
 
 [dependencies]
-anyhow = "1.0.104"
-arc-swap = { version = "1.9.4", features = ["weak"] }
+anyhow = "1.0.105"
+arc-swap = { version = "1.9.5", features = ["weak"] }
 blob = { version = "0.1.0", path = "../blob" }
-crossfire = "3.1.22"
+crossfire = "3.1.23"
 cxx = "1.0.194"
 cxxerror = { version = "0.1.0", path = "../edenfs_ffi/cxxerror" }
 edenfs-telemetry = { path = "../../../fs/rust/edenfs-telemetry" }
-env_logger = { version = "0.11.11", features = ["color"] }
+env_logger = { version = "0.11.13", features = ["color"] }
 flume = "0.12.0"
 log = { version = "0.4.35", features = ["kv_unstable", "kv_unstable_std"] }
 parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde"] }
+sapling-auth = { version = "0.1.0", path = "../auth" }
 sapling-cats = { version = "0.1.0", path = "../cats" }
 sapling-configloader = { version = "0.1.0", path = "../config/loader" }
 sapling-constructors = { version = "0.1.0", path = "../constructors" }
@@ -48,14 +49,14 @@ sapling-testutil = { version = "0.1.0", path = "../util/testutil" }
 sapling-types = { version = "0.1.0", path = "../types" }
 sapling-vfs = { version = "0.1.0", path = "../vfs" }
 sapling-walkdetector = { version = "0.1.0", path = "../walkdetector" }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
-smallvec = { version = "1.16.5", default-features = false }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
-tracing-subscriber = { version = "0.3.23", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+smallvec = { version = "1.16.7", default-features = false }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
+tracing-subscriber = { version = "0.3.24", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }
 
 [dev-dependencies]
-http = "1.5.0"
-rand_chacha = "0.10"
+http = "1.6.0"
+rand_chacha = "0.10.1"
 tempfile = "3.27.0"
 url = "2.5.8"
 

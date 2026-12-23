@@ -8,12 +8,12 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 artillery_http_ext = { version = "0.1.0", path = "../rust/artillery_http_ext" }
-async-compression = { version = "0.4.52", features = ["brotli", "bzip2", "deflate", "futures-io", "gzip", "tokio", "zlib", "zstd", "zstdmt"] }
+async-compression = { version = "0.4.54", features = ["brotli", "bzip2", "deflate", "futures-io", "gzip", "tokio", "zlib", "zstd", "zstdmt"] }
 async-trait = "0.1.92"
 base64 = { version = "0.23.1", features = ["alloc"] }
-bytes = { version = "1.12.1", features = ["serde"] }
+bytes = { version = "1.12.2", features = ["serde"] }
 cached_config = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 cats = { version = "0.1.0", path = "../cats" }
 cloned = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
@@ -27,21 +27,21 @@ futures_stats = { version = "0.1.0", git = "https://github.com/facebookexperimen
 gotham = "0.8.1"
 gotham_derive = "0.8.1"
 hex = { version = "0.4.3", features = ["alloc"] }
-hickory-resolver = { version = "0.26.3", features = ["system-config", "tokio"] }
-http = "1.5.0"
+hickory-resolver = { version = "0.26.4", features = ["system-config", "tokio"] }
+http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
-hyper = { version = "=1.11.0", features = ["client", "http1", "http2"] }
-hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "http2", "server-auto", "service", "tokio"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "server-auto", "service", "tokio"] }
 justknobs_ext = { version = "0.1.0", path = "../rust/justknobs_ext" }
 metaconfig_types = { version = "0.1.0", path = "../../metaconfig/types" }
 metadata = { version = "0.1.0", path = "../metadata" }
 mime = "0.3.18"
 mononoke_macros = { version = "0.1.0", path = "../mononoke_macros" }
-openssl = "0.10.80"
+openssl = "0.10.83"
 percent-encoding = "2.1"
 permission_checker = { version = "0.1.0", path = "../permission_checker" }
-pin-project = "1.1.13"
+pin-project = "1.2.0"
 quiet_stream = { version = "0.1.0", path = "../quiet_stream" }
 rate_limiting = { version = "0.1.0", path = "../rate_limiting" }
 request_context_ext = { version = "0.1.0", path = "../rust/request_context_ext" }
@@ -49,13 +49,13 @@ sapling-cats-constants = { version = "0.1.0", path = "../../../scm/lib/cats/cons
 sapling-clientinfo = { version = "0.1.0", path = "../../../scm/lib/clientinfo" }
 scopeguard = "1.2.0"
 scuba_ext = { version = "0.1.0", path = "../scuba_ext" }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 time_ext = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 tokio-openssl = "0.6.5"
 tokio-util = { version = "0.7.20", features = ["full"] }
 tower-service = "0.3.3"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 yield_stream = { version = "0.1.0", path = "../yield_stream" }
 
 [lints]

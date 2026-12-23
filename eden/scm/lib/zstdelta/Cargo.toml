@@ -19,10 +19,10 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-libc = "0.2.186"
+libc = "0.2.192"
 zstd-sys = { version = "2.1.2", features = ["experimental"], default-features = false }
 
 [dev-dependencies]
 quickcheck = "1.1"
 rand = "0.10.3"
-rand_chacha = "0.10"
+rand_chacha = "0.10.1"

@@ -8,9 +8,9 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 artillery_http_ext = { version = "0.1.0", path = "../../../common/rust/artillery_http_ext" }
-async-compression = { version = "0.4.52", features = ["brotli", "bzip2", "deflate", "futures-io", "gzip", "tokio", "zlib", "zstd", "zstdmt"] }
+async-compression = { version = "0.4.54", features = ["brotli", "bzip2", "deflate", "futures-io", "gzip", "tokio", "zlib", "zstd", "zstdmt"] }
 async-stream = "0.3"
 async-trait = "0.1.92"
 base64 = { version = "0.23.1", features = ["alloc"] }
@@ -18,7 +18,7 @@ blobstore = { version = "0.1.0", path = "../../../blobstore" }
 bonsai_hg_mapping = { version = "0.1.0", path = "../../../repo_attributes/bonsai_hg_mapping" }
 bookmarks = { version = "0.1.0", path = "../../../repo_attributes/bookmarks" }
 bookmarks_movement = { version = "0.1.0", path = "../../../repo_attributes/bookmarks/bookmarks_movement" }
-bytes = { version = "1.12.1", features = ["serde"] }
+bytes = { version = "1.12.2", features = ["serde"] }
 cached_config = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 cloned = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 commit_cloud_types = { version = "0.1.0", path = "../../../features/commit_cloud/types" }
@@ -36,9 +36,9 @@ gotham_derive = "0.8.1"
 gotham_ext = { version = "0.1.0", path = "../../../common/gotham_ext" }
 hex = { version = "0.4.3", features = ["alloc"] }
 hooks = { version = "0.1.0", path = "../../../features/hooks" }
-http = "1.5.0"
+http = "1.6.0"
 http-body-util = "0.1.5"
-itertools = "0.15.0"
+itertools = "0.16.0"
 justknobs_ext = { version = "0.1.0", path = "../../../common/rust/justknobs_ext" }
 manifest = { version = "0.1.0", path = "../../../manifest" }
 maplit = "1.0"
@@ -52,13 +52,14 @@ mononoke_macros = { version = "0.1.0", path = "../../../common/mononoke_macros" 
 mononoke_types = { version = "0.1.0", path = "../../../mononoke_types" }
 nonzero_ext = "0.3.0"
 permission_checker = { version = "0.1.0", path = "../../../common/permission_checker" }
-pin-project = "1.1.13"
+pin-project = "1.2.0"
 rand = "0.10.3"
 rate_limiting = { version = "0.1.0", path = "../../../common/rate_limiting" }
 rate_limiting_config = { version = "0.1.0", path = "../../../../../configerator/structs/scm/mononoke/ratelimiting" }
-rayon = "1.11.0"
+rayon = "1.12.0"
 repo_blobstore = { version = "0.1.0", path = "../../../repo_attributes/repo_blobstore" }
 repo_identity = { version = "0.1.0", path = "../../../repo_attributes/repo_identity" }
+restricted_paths = { version = "0.1.0", path = "../../../repo_attributes/restricted_paths" }
 sapling-cats-constants = { version = "0.1.0", path = "../../../../scm/lib/cats/constants" }
 sapling-clientinfo = { version = "0.1.0", path = "../../../../scm/lib/clientinfo" }
 sapling-dag-types = { version = "0.2.0", path = "../../../../scm/lib/dag/dag-types" }
@@ -66,20 +67,20 @@ sapling-edenapi_types = { version = "0.1.0", path = "../../../../scm/lib/edenapi
 sapling-revisionstore_types = { version = "0.1.0", path = "../../../../scm/lib/revisionstore/types" }
 sapling-types = { version = "0.1.0", path = "../../../../scm/lib/types" }
 scuba_ext = { version = "0.1.0", path = "../../../common/scuba_ext" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_cbor = "0.11.2"
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
-sha2 = "0.11.0"
-smallvec = { version = "1.16.5", features = ["const_generics", "impl_bincode", "serde", "specialization", "union", "write"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+sha2 = "0.11.3"
+smallvec = { version = "1.16.7", features = ["const_generics", "impl_bincode", "serde", "specialization", "union", "write"] }
 sorted_vector_map = { version = "0.2.1", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 stats = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 streaming_clone = { version = "0.1.0", path = "../../../repo_client/streaming_clone" }
 thiserror = "2.0.21"
 time_ext = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 time_window_counter = { version = "0.1.0", path = "../../../common/time_window_counter" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 tokio-util = { version = "0.7.20", features = ["full"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 vec1 = { version = "1.12.1", features = ["serde"] }
 
 [dev-dependencies]
@@ -90,7 +91,6 @@ memblob = { version = "0.1.0", path = "../../../blobstore/memblob" }
 mercurial_derivation = { version = "0.1.0", path = "../../../derived_data/mercurial_derivation" }
 pushrebase = { version = "0.1.0", path = "../../../features/pushrebase" }
 repo_derived_data = { version = "0.1.0", path = "../../../repo_attributes/repo_derived_data" }
-restricted_paths = { version = "0.1.0", path = "../../../repo_attributes/restricted_paths" }
 samplingblob = { version = "0.1.0", path = "../../../blobstore/samplingblob" }
 test_repo_factory = { version = "0.1.0", path = "../../../repo_factory/test_repo_factory" }
 tests_utils = { version = "0.1.0", path = "../../../tests/utils" }

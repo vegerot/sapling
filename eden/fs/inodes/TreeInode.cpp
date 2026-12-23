@@ -1097,7 +1097,7 @@ TreeInode::getChildren(const ObjectFetchContextPtr& context, bool loadInodes) {
   }
 
   std::vector<std::pair<PathComponent, folly::Try<VirtualInode>>> result;
-  std::vector<folly::coro::Task<VirtualInode>> tasks;
+  std::vector<folly::coro::movable_task<VirtualInode>> tasks;
   std::vector<size_t> taskIdx;
   std::vector<std::pair<PathComponent, TreeInode::LoadChildCleanUp>>
       inodeLoadCleanUps;
@@ -1143,7 +1143,7 @@ TreeInode::getChildren(const ObjectFetchContextPtr& context, bool loadInodes) {
                 [](std::shared_ptr<ObjectStore> s,
                    PendingDirFetch fetch,
                    ObjectFetchContextPtr ctx)
-                    -> folly::coro::Task<VirtualInode> {
+                    -> folly::coro::movable_task<VirtualInode> {
                   co_await folly::coro::co_reschedule_on_current_executor;
                   auto tree = co_await s->co_getTree(fetch.treeId, ctx);
                   auto virtualInode = VirtualInode{std::move(tree), fetch.mode};
@@ -1166,7 +1166,7 @@ TreeInode::getChildren(const ObjectFetchContextPtr& context, bool loadInodes) {
         tasks.emplace_back(
             folly::coro::co_invoke(
                 [](folly::SemiFuture<InodePtr> loadFut)
-                    -> folly::coro::Task<VirtualInode> {
+                    -> folly::coro::movable_task<VirtualInode> {
                   auto inode = co_await std::move(loadFut);
                   co_return VirtualInode{std::move(inode)};
                 },
@@ -1204,7 +1204,7 @@ TreeInode::co_getChildrenAttributes(
   // SCOPE_EXIT drains inodeLoadCleanUps after the lock is released; per-child
   // attribute tasks run in parallel via collectAllTryRange post-lock.
   std::vector<PathComponent> names;
-  std::vector<folly::coro::Task<EntryAttributes>> tasks;
+  std::vector<folly::coro::movable_task<EntryAttributes>> tasks;
   std::vector<std::pair<PathComponent, TreeInode::LoadChildCleanUp>>
       inodeLoadCleanUps;
 
@@ -1239,6 +1239,12 @@ TreeInode::co_getChildrenAttributes(
             objectStore,
             lastCheckoutTime,
             context.copy()));
+      } else if (
+          auto attributes = dirFetch.has_value()
+              ? tryGetChildTreeAttributesWithoutFetch(
+                    dirFetch->treeId, requestedAttributes, subPath)
+              : std::nullopt) {
+        tasks.emplace_back(folly::coro::makeTask(std::move(*attributes)));
       } else if (dirFetch.has_value()) {
         tasks.emplace_back(coFetchTreeEntryAttributes(
             dirFetch->treeId,
@@ -2773,16 +2779,51 @@ ImmediateFuture<folly::Unit> TreeInode::rmdir(
       });
 }
 
+namespace {
+/**
+ * Appends what the overlay has under the materialized directory `inodeNumber`,
+ * whose path is `path`, children before their directory. The directory is not
+ * loaded, so nothing under it is loaded either.
+ */
+void appendOverlayDescendants(
+    Overlay& overlay,
+    InodeNumber inodeNumber,
+    RelativePathPiece path,
+    std::vector<TreeInode::RemovedPath>& removed) {
+  for (const auto& [name, entry] : overlay.loadOverlayDir(inodeNumber)) {
+    auto childPath = path + name;
+    if (entry.isDirectory() && entry.isMaterialized()) {
+      appendOverlayDescendants(
+          overlay, entry.getInodeNumber(), childPath, removed);
+    }
+    removed.emplace_back(std::move(childPath), entry.getDtype());
+  }
+}
+} // namespace
+
 void TreeInode::removeAllChildrenRecursively(
     InvalidationRequired invalidate,
     const ObjectFetchContextPtr& context,
-    const RenameLock& renameLock) {
-  // If this tree is not materialized and has no entries, we can return early
-  // without materializing, since there's nothing to remove.
+    const RenameLock& renameLock,
+    std::vector<RemovedPath>* FOLLY_NULLABLE removed) {
   {
     auto contents = lockContentsRead();
-    if (!contents->isMaterialized() && contents->entries.empty()) {
-      return;
+    if (!contents->isMaterialized()) {
+      // If this tree is not materialized and has no entries, we can return
+      // early without materializing, since there's nothing to remove.
+      if (contents->entries.empty()) {
+        return;
+      }
+      // A directory that matches source control is a single removal.
+      removed = nullptr;
+    }
+  }
+
+  std::optional<RelativePath> path;
+  if (removed) {
+    path = getPath();
+    if (!path.has_value()) {
+      removed = nullptr;
     }
   }
 
@@ -2806,7 +2847,8 @@ void TreeInode::removeAllChildrenRecursively(
 
   // Step 2, Clear contents in the child folders
   for (auto& treeNode : loadedTreeNodes) {
-    treeNode->removeAllChildrenRecursively(invalidate, context, renameLock);
+    treeNode->removeAllChildrenRecursively(
+        invalidate, context, renameLock, removed);
   }
 
   loadedTreeNodes.clear();
@@ -2819,6 +2861,19 @@ void TreeInode::removeAllChildrenRecursively(
     auto inodeNum = it->second.getInodeNumber();
     bool isDir = it->second.isDirectory();
     bool isLoaded = it->second.getInode() != nullptr;
+    const auto dtype = it->second.getDtype();
+    std::optional<RelativePath> removedPath;
+    if (removed) {
+      auto& out = *removed;
+      removedPath = *path + it->first;
+      if (!isLoaded && isDir && it->second.isMaterialized()) {
+        const auto savedSize = out.size();
+        SCOPE_FAIL {
+          out.resize(savedSize);
+        };
+        appendOverlayDescendants(*getOverlay(), inodeNum, *removedPath, out);
+      }
+    }
     if (isLoaded) {
       // If a treeInode is not empty, i.e. files were added to the tree
       // between step2 and step3, an exception will be thrown.
@@ -2848,6 +2903,9 @@ void TreeInode::removeAllChildrenRecursively(
     }
     // Erase from contents must happen right after markUnlink
     it = contents->entries.erase(it);
+    if (removed && removedPath.has_value()) {
+      removed->emplace_back(std::move(*removedPath), dtype);
+    }
 
     // A loaded child frees its own overlay state when it is unloaded, which
     // may not happen until the kernel drops its references to it. Freeing it
@@ -2870,7 +2928,8 @@ void TreeInode::removeAllChildrenRecursively(
 
 InodePtr TreeInode::tryRemoveUnloadedChild(
     PathComponentPiece name,
-    InvalidationRequired invalidate) {
+    InvalidationRequired invalidate,
+    bool journalChildren) {
 #ifndef _WIN32
   if (getNodeId() == getMount()->getDotEdenInodeNumber()) {
     throw InodeError(EPERM, inodePtrFromThis());
@@ -2901,6 +2960,7 @@ InodePtr TreeInode::tryRemoveUnloadedChild(
 
   std::optional<PathComponent> inodeName;
   dtype_t dtype;
+  std::vector<RemovedPath> removedChildren;
   {
     auto contents = lockContentsWrite();
 
@@ -2921,6 +2981,13 @@ InodePtr TreeInode::tryRemoveUnloadedChild(
     // erase() invalidates the iterator.
     bool isDir = it->second.isDirectory();
     dtype = it->second.getDtype();
+    if (journalChildren && isDir && it->second.isMaterialized()) {
+      appendOverlayDescendants(
+          *getOverlay(),
+          inodeNumber,
+          myPath.value() + inodeName->piece(),
+          removedChildren);
+    }
 
     contents->entries.erase(it);
     if (InvalidationRequired::Yes == invalidate) {
@@ -2939,17 +3006,21 @@ InodePtr TreeInode::tryRemoveUnloadedChild(
         getNodeId(), inodeName->piece(), contents->entries);
   }
 
-  getMount()->getJournal().recordRemoved(
-      myPath.value() + inodeName->piece(), dtype);
+  auto& journal = getMount()->getJournal();
+  for (const auto& [path, type] : removedChildren) {
+    journal.recordRemoved(path, type);
+  }
+  journal.recordRemoved(myPath.value() + inodeName->piece(), dtype);
   return nullptr;
 }
 
 ImmediateFuture<folly::Unit> TreeInode::removeRecursivelyNoFlushInvalidation(
     PathComponentPiece name,
     InvalidationRequired invalidate,
-    const ObjectFetchContextPtr& context) {
+    const ObjectFetchContextPtr& context,
+    bool journalChildren) {
   // Fast return if the node is unloaded and removed
-  auto child = tryRemoveUnloadedChild(name, invalidate);
+  auto child = tryRemoveUnloadedChild(name, invalidate, journalChildren);
   if (!child) {
     return folly::unit;
   }
@@ -2960,8 +3031,19 @@ ImmediateFuture<folly::Unit> TreeInode::removeRecursivelyNoFlushInvalidation(
   } else {
     {
       auto renameLock = inodePtrFromThis()->getMount()->acquireRenameLock();
+      std::vector<RemovedPath> removed;
+      SCOPE_EXIT {
+        // The children that were removed stay removed when the rest fails.
+        auto& journal = getMount()->getJournal();
+        for (const auto& [path, type] : removed) {
+          journal.recordRemoved(path, type);
+        }
+      };
       child.asTreePtr()->removeAllChildrenRecursively(
-          invalidate, context, renameLock);
+          invalidate,
+          context,
+          renameLock,
+          journalChildren ? &removed : nullptr);
     }
     return inodePtrFromThis()->removeImpl<TreeInodePtr>(
         PathComponent{name}, std::move(child), invalidate, 1, context);
@@ -2971,8 +3053,11 @@ ImmediateFuture<folly::Unit> TreeInode::removeRecursivelyNoFlushInvalidation(
 ImmediateFuture<folly::Unit> TreeInode::removeRecursively(
     PathComponentPiece name,
     InvalidationRequired invalidate,
-    const ObjectFetchContextPtr& context) {
-  return this->removeRecursivelyNoFlushInvalidation(name, invalidate, context)
+    const ObjectFetchContextPtr& context,
+    bool journalChildren) {
+  return this
+      ->removeRecursivelyNoFlushInvalidation(
+          name, invalidate, context, journalChildren)
       .thenValue(
           [self = inodePtrFromThis(),
            invalidate](folly::Unit&&) -> ImmediateFuture<folly::Unit> {
@@ -4163,7 +4248,7 @@ ImmediateFuture<Unit> TreeInode::diff(
               RelativePath currentPath,
               std::vector<shared_ptr<const Tree>> trees,
               const GitIgnoreStack* parentIgnore,
-              bool isIgnored) -> folly::coro::Task<Unit> {
+              bool isIgnored) -> folly::coro::movable_task<Unit> {
             co_return co_await self->co_diff(
                 context,
                 currentPath,
@@ -4763,12 +4848,13 @@ folly::coro::now_task<folly::Unit> TreeInode::co_computeDiff(
       ignore.get(),
       isIgnored);
 
-  std::vector<folly::coro::Task<folly::Unit>> deferredTasks;
+  std::vector<folly::coro::movable_task<folly::Unit>> deferredTasks;
   deferredTasks.reserve(deferredEntries.size());
   for (auto& entry : deferredEntries) {
     deferredTasks.push_back(
         folly::coro::co_invoke(
-            [entryPtr = entry.get()]() -> folly::coro::Task<folly::Unit> {
+            [entryPtr =
+                 entry.get()]() -> folly::coro::movable_task<folly::Unit> {
               co_return co_await entryPtr->co_run();
             }));
   }
@@ -4901,13 +4987,13 @@ folly::coro::now_task<CheckoutSubtreeResult> TreeInode::co_checkout(
   co_await self->getMount()->getServerState()->getFaultInjector().co_checkAsync(
       "TreeInode::checkout", getLogPath(), ctx->isDryRun());
 
-  std::vector<folly::coro::Task<CheckoutActionResult>> actionTasks;
+  std::vector<folly::coro::movable_task<CheckoutActionResult>> actionTasks;
   actionTasks.reserve(setup.actions.size());
   for (const auto& action : setup.actions) {
     actionTasks.push_back(
         folly::coro::co_invoke(
             [action, ctx, store = &getObjectStore()]()
-                -> folly::coro::Task<CheckoutActionResult> {
+                -> folly::coro::movable_task<CheckoutActionResult> {
               co_await folly::coro::co_reschedule_on_current_executor;
               co_return co_await action->co_run(ctx, store);
             }));
@@ -6483,8 +6569,8 @@ folly::coro::now_task<folly::Unit> TreeInode::co_finishInvalidateDirCache(
         getMount()->getInvalidationThreadPool().get(),
         folly::coro::co_invoke(
             [fsChannel = snapshot.prjfsChannel,
-             path = std::move(
-                 *snapshot.windowsPath)]() -> folly::coro::Task<folly::Unit> {
+             path = std::move(*snapshot.windowsPath)]()
+                -> folly::coro::movable_task<folly::Unit> {
               auto result = fsChannel->addDirectoryPlaceholder(path);
               if (result.hasException()) {
                 co_yield folly::coro::co_error(std::move(result).exception());
@@ -8127,6 +8213,7 @@ ImmediateFuture<struct stat> TreeInode::setattr(
 
     if (existing.shouldShortCircuitMetadataUpdate(desired)) {
       existing.applyToStat(result);
+      result.st_nlink = contents->entries.size() + 2;
       XLOG(DBG7, "Skipping materialization because setattr is a noop");
       return result;
     }
@@ -8146,6 +8233,9 @@ ImmediateFuture<struct stat> TreeInode::setattr(
       getNodeId(),
       [&](auto& metadata) { metadata.updateFromDesired(getClock(), desired); });
   metadata.applyToStat(result);
+  // As in stat(): the entries plus "." and "..". Callers such as FSKit cache
+  // these attributes.
+  result.st_nlink = contents->entries.size() + 2;
 
   // Update Journal
   updateJournal();
@@ -8171,7 +8261,7 @@ ImmediateFuture<std::string> TreeInode::getxattr(
         // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
         folly::coro::co_invoke(
             [](TreeInodePtr self, ObjectFetchContextPtr context)
-                -> folly::coro::Task<std::string> {
+                -> folly::coro::movable_task<std::string> {
               auto hash = co_await self->co_getDigestHash(context);
               if (!hash.has_value()) {
                 throw InodeError(kENOATTR, self);

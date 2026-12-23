@@ -39,6 +39,7 @@ use arc_swap::ArcSwap;
 use cached_config::ConfigStore;
 use cached_config::ConfigVersionInfo;
 use cloned::cloned;
+use metaconfig_parser::ConfigFor;
 use metaconfig_parser::ConfigRoot;
 use metaconfig_parser::DeploymentLocation;
 use metaconfig_parser::RepoConfigEntry;
@@ -49,6 +50,7 @@ use metaconfig_parser::configerator_manifest_handle;
 use metaconfig_parser::deployment_config_handle;
 use metaconfig_types::RepoConfig;
 use metaconfig_types::RepoConfigSource;
+use mononoke_macros::mononoke;
 use mononoke_types::RepositoryId;
 use regex::Regex;
 use repos::MononokeService;
@@ -56,6 +58,7 @@ use repos::RepoSpec;
 use stats::prelude::*;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::error;
 use tracing::info;
@@ -63,8 +66,9 @@ use tracing::warn;
 
 use crate::manifest_source::ManifestSource;
 pub use crate::receiver::ConfigUpdateReceiver;
-use crate::spec_provider::RepoSpecHandle;
+pub use crate::spec_provider::RepoSpecHandle;
 use crate::spec_provider::find_unlisted;
+use crate::spec_provider::unlisted_repos_enabled;
 use crate::watcher::ConfigSource;
 use crate::watcher::RepoHandleEvent;
 use crate::watcher::liveness_updater;
@@ -194,6 +198,8 @@ pub struct MononokeConfigs {
     /// The tier whose `tier_overrides` resolve repo configs: the tier, or the
     /// service's legacy tier when configs come from a deployment.
     tier_name: Option<String>,
+    /// The service whose per-service settings resolve repo configs.
+    settings_service: Option<MononokeService>,
     /// Sender side of the control channel that notifies `unified_config_watcher`
     /// when a new per-repo `ConfigUpdateWatcher<RepoSpec>` has been created
     /// (via sync_repo_handles or load_repo_config_handle) so it can be added
@@ -207,8 +213,10 @@ impl MononokeConfigs {
     /// `config_store`: `scm/mononoke/repos/tiers/<tier>_manifest` plus the
     /// per-repo `RepoSpec` each manifest entry names, all watched for changes.
     /// With `repo_scope`, the manifest lists only the repos in it.
+    /// Per-service settings resolve for `service`, the one the program declares.
     pub fn new(
         tier: &str,
+        service: Option<MononokeService>,
         config_store: &ConfigStore,
         runtime_handle: Handle,
         repo_scope: Option<RepoScope>,
@@ -218,6 +226,7 @@ impl MononokeConfigs {
         Self::from_source(
             narrowed(ManifestSource::tier(manifest_handle), repo_scope)?,
             tier.to_owned(),
+            service,
             config_store,
             config_store.clone(),
             runtime_handle,
@@ -260,6 +269,7 @@ impl MononokeConfigs {
         Self::from_source(
             source,
             tier,
+            Some(service),
             config_store,
             repo_config_store,
             runtime_handle,
@@ -269,6 +279,7 @@ impl MononokeConfigs {
     fn from_source(
         source: ManifestSource,
         tier: String,
+        settings_service: Option<MononokeService>,
         config_store: &ConfigStore,
         repo_config_store: ConfigStore,
         runtime_handle: Handle,
@@ -300,6 +311,7 @@ impl MononokeConfigs {
         let config_source = ConfigSource {
             manifest: source.clone(),
             tier: tier.clone(),
+            service: settings_service,
         };
 
         let maybe_liveness_updater = Some(runtime_handle.spawn(liveness_updater()));
@@ -334,6 +346,7 @@ impl MononokeConfigs {
             config_store: Some(config_store.clone()),
             repo_config_store: Some(repo_config_store),
             tier_name: Some(tier),
+            settings_service,
             repo_handle_event_tx,
         })
     }
@@ -351,6 +364,7 @@ impl MononokeConfigs {
             config_store: None,
             repo_config_store: None,
             tier_name: None,
+            settings_service: None,
             repo_handle_event_tx: None,
         }
     }
@@ -478,6 +492,12 @@ impl MononokeConfigs {
         self.tier_name.as_deref()
     }
 
+    /// The service whose per-service settings resolve repo configs: the
+    /// deployment service, or the service the program declares.
+    pub fn settings_service(&self) -> Option<MononokeService> {
+        self.settings_service
+    }
+
     /// The live per-repo `RepoSpec` read straight from its subscribed config
     /// handle (bypassing the bulk config cache), so the reconcile controller sees
     /// current desired state for drift detection, with where that spec came
@@ -504,6 +524,32 @@ impl MononokeConfigs {
             .unwrap_or_default()
     }
 
+    /// Re-reads this job's configs now instead of at the next poll, and returns
+    /// once every change read has been applied and its receivers notified, or
+    /// with an error naming the changes that were rejected.
+    /// For tools and tests that wait for an edit to take effect; static
+    /// configs have nothing to re-read.
+    pub async fn refresh_now(&self) -> Result<()> {
+        let (Some(store), Some(events)) = (
+            self.repo_config_store.clone(),
+            self.repo_handle_event_tx.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        // The store holds the manifest's handle for as long as this job runs,
+        // so the update never waits for a first handle to be registered.
+        mononoke::spawn_blocking(move || store.force_update_configs())
+            .await
+            .context("Failed to re-read the configs")?;
+        let (applied_tx, applied_rx) = oneshot::channel();
+        events
+            .send(RepoHandleEvent::Flush(applied_tx))
+            .map_err(|_| anyhow!("The config watcher has stopped"))?;
+        applied_rx
+            .await
+            .context("The config watcher stopped before applying the configs")?
+    }
+
     /// Register an instance of ConfigUpdateReceiver to receive notifications of updates to
     /// the underlying configs which can then be used to perform further actions. Note that
     /// the operation performed by the ConfigUpdateReceiver should not be too long running.
@@ -520,23 +566,24 @@ impl MononokeConfigs {
 
     /// Ends the subscription of a repo the job no longer holds, unless the
     /// manifest sync subscribes it, so a later change such as re-enabling it is
-    /// seen.
+    /// seen. Returns the removed handle, whose drop ends the subscription, so a
+    /// caller holding a lock can drop it once it has released the lock.
     /// No-op if no handle is held.
-    pub fn remove_repo_config_handle(&self, repo_name: &str) {
+    pub fn remove_repo_config_handle(&self, repo_name: &str) -> Option<RepoSpecHandle> {
         if self.syncs_repo(repo_name) {
-            return;
+            return None;
         }
-        let had_handle = match self.repo_handles.write() {
-            Ok(mut handles) => handles.remove(repo_name).is_some(),
+        let handle = match self.repo_handles.write() {
+            Ok(mut handles) => handles.remove(repo_name),
             Err(e) => {
                 error!("repo_handles lock poisoned while removing {repo_name}: {e}");
-                false
+                None
             }
         };
         // Evict the cached config only with the handle, so a later get_or_load
         // re-parses from a fresh handle instead of serving stale config
         // (S685134); a static config has no handle and stays.
-        if had_handle {
+        if handle.is_some() {
             info!("Removed config handle for repo: {repo_name}");
             if self.repo_configs.load().repos.contains_key(repo_name) {
                 self.repo_configs.rcu(|current| {
@@ -546,6 +593,7 @@ impl MononokeConfigs {
                 });
             }
         }
+        handle
     }
 
     /// Whether the manifest sync keeps `repo_name` subscribed: it is in the
@@ -673,6 +721,9 @@ impl MononokeConfigs {
             else {
                 return Ok(None);
             };
+            if !unlisted_repos_enabled(name) {
+                return Ok(None);
+            }
             return Ok(find_unlisted(config_store, tier, name));
         };
         let config_store = self
@@ -685,9 +736,32 @@ impl MononokeConfigs {
     /// The config of the repo called `name`, which the manifest does not
     /// list, if a source finds it by name: the knob is on for `name` and its
     /// entity serves this tier. Subscribes to its spec if so. With the knob off
-    /// for `name`, nothing is read.
-    pub fn find_unlisted_repo(&self, name: &str) -> Result<Option<RepoConfig>> {
-        self.ensure_repo_config_handle(name)?;
+    /// for `name`, or the manifest listing it, nothing is read.
+    ///
+    /// The entity is read on a blocking thread: Configerator fetches a path on
+    /// its first read, and a missing entity keeps no subscription, so each
+    /// call for it fetches again.
+    pub async fn find_unlisted_repo(&self, name: &str) -> Result<Option<RepoConfig>> {
+        if !self.has_repo_handle(name)? {
+            let (Some(manifest), Some(config_store), Some(tier)) = (
+                self.manifest(),
+                self.config_store.clone(),
+                self.tier_name.clone(),
+            ) else {
+                return Ok(None);
+            };
+            if manifest.repo(name).is_some() || !unlisted_repos_enabled(name) {
+                return Ok(None);
+            }
+            let entity_name = name.to_owned();
+            let Some(handle) =
+                mononoke::spawn_blocking(move || find_unlisted(&config_store, &tier, &entity_name))
+                    .await?
+            else {
+                return Ok(None);
+            };
+            self.add_repo_handle(name, handle)?;
+        }
         let found = self
             .repo_handles
             .read()
@@ -700,18 +774,38 @@ impl MononokeConfigs {
         self.get_or_load_repo_config(name).map(Some)
     }
 
+    /// The repos found by name ([`Self::find_unlisted_repo`]) that the
+    /// manifest does not list, that are still subscribed and that the knob
+    /// still finds. A repo leaves once the manifest lists it, once its entity
+    /// stops serving this tier, which ends its subscription, or once the knob
+    /// is off for it.
+    pub fn found_unlisted_repo_names(&self) -> Vec<String> {
+        let manifest = self.manifest();
+        let listed = |name: &str| manifest.as_ref().is_some_and(|m| m.repo(name).is_some());
+        match self.repo_handles.read() {
+            Ok(handles) => handles
+                .iter()
+                .filter(|(name, subscription)| {
+                    subscription.source.decided_by_spec()
+                        && !listed(name)
+                        && unlisted_repos_enabled(name)
+                })
+                .map(|(name, _)| name.clone())
+                .collect(),
+            Err(e) => {
+                warn!("repo_handles lock poisoned: {e}");
+                Vec::new()
+            }
+        }
+    }
+
     /// Idempotent best-effort subscription of a per-repo `ConfigHandle`.
     /// No-op when already registered, when there is no manifest, or when no
     /// spec source has the repo (a static config). Subscription failure of a
     /// listed repo is the only `Err` path. Closes the gap that caused
     /// S678887.
     pub fn ensure_repo_config_handle(&self, repo_name: &str) -> Result<()> {
-        if self
-            .repo_handles
-            .read()
-            .map_err(|e| anyhow!("repo_handles lock poisoned: {e}"))?
-            .contains_key(repo_name)
-        {
+        if self.has_repo_handle(repo_name)? {
             return Ok(());
         }
 
@@ -724,6 +818,20 @@ impl MononokeConfigs {
         else {
             return Ok(());
         };
+        self.add_repo_handle(repo_name, handle)
+    }
+
+    fn has_repo_handle(&self, repo_name: &str) -> Result<bool> {
+        Ok(self
+            .repo_handles
+            .read()
+            .map_err(|e| anyhow!("repo_handles lock poisoned: {e}"))?
+            .contains_key(repo_name))
+    }
+
+    /// Keeps `handle` as the subscription of `repo_name`, unless a concurrent
+    /// caller kept one first.
+    fn add_repo_handle(&self, repo_name: &str, handle: RepoSpecHandle) -> Result<()> {
         let watcher = handle.handle.watcher();
 
         // Check-under-write-lock: if a concurrent caller won the race,
@@ -855,7 +963,10 @@ impl MononokeConfigs {
             manifest,
             repo_name,
             Arc::unwrap_or_clone(repo_spec),
-            tier,
+            ConfigFor {
+                tier: tier.to_owned(),
+                service: self.settings_service,
+            },
         )?;
         // Provenance comes only from the ConfigHandle accessor, never from thrift RepoSpec fields.
         Ok((repo_config, source_of(version_info)))

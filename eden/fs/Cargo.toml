@@ -23,35 +23,32 @@ path = "facebook/packaging/edenfs_restarter_launcher.rs"
 test = false
 
 [patch.crates-io]
-arrow = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-arith = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-array = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-buffer = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-cast = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-csv = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-data = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-flight = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-ipc = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-json = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-ord = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-pyarrow = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-row = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-schema = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-select = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
-arrow-string = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "fcfe2b4160f6c99107dc89edecdfcd3ff9a4c867" }
+arrow = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-arith = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-array = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-buffer = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-cast = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-csv = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-data = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-flight = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-ipc = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-json = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-ord = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-pyarrow = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-row = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-schema = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-select = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
+arrow-string = { version = "57", git = "https://github.com/apache/arrow-rs", rev = "0cb5954603caacefadeec7cdd304c5f2dd36fa65" }
 audio_streams = { git = "https://github.com/google/crosvm", rev = "7644716341320502d04d9b9e96d8bed591bb0c16" }
-backtrace = { git = "https://github.com/rust-lang/backtrace-rs", rev = "df979dcf80027eb047d7bb9e0874710c15009f31" }
 boring = { git = "https://github.com/signalapp/boring", rev = "1405df0a23a0335618f88ed328c76f67646b088f" }
 boring-sys = { git = "https://github.com/signalapp/boring", rev = "1405df0a23a0335618f88ed328c76f67646b088f" }
-c2pa = { git = "https://github.com/peekmoar/c2pa-rs", rev = "bc2e763f3333eb7aaa1f169b045c9bbf60b146f7" }
+c2pa = { git = "https://github.com/fbsource/c2pa-rs", rev = "ed00ca254f7dfde0ffed19051db5166764827baf" }
 console-api = { git = "https://github.com/tokio-rs/console", rev = "b59758e5a6effe3a9df3ec84a2f28d319d178234" }
-crypto-glue = { git = "https://github.com/kanidm/crypto-glue", rev = "ba2793ad17f183a0b07a668f0aafbb55d62fdd4d" }
 cxx = { git = "https://github.com/facebookexperimental/cxx.git", rev = "b835645da52253df462725516fbd460ef000d496" }
 cxx-build = { git = "https://github.com/facebookexperimental/cxx.git", rev = "b835645da52253df462725516fbd460ef000d496" }
 darwin-libproc = { git = "https://github.com/fbsource/darwin-libproc", rev = "f73ddb1002d51ae74c1b41670fae56bd5896b7a3" }
 deelevate = { git = "https://github.com/wez/EleDo", rev = "96d9933ed33cb952f81ed33dc602dd131b18d4d0" }
 fixed = { git = "https://gitlab.com/tinozzo123/fixed", rev = "e7d72487b9da972d3ed7aec7bc32c12cd8881994" }
-gimli = { git = "https://github.com/gimli-rs/gimli.git", rev = "64a7a194fb5fe43d474fd9c101555e5a81b1d36c" }
 gimli-0-33 = { package = "gimli", git = "https://github.com/gimli-rs/gimli.git", rev = "ebad63b48e960270b8d8d0dec74f5b2e54cad13f" }
 imgui = { git = "https://github.com/imgui-rs/imgui-rs.git", rev = "2abba18c08fb5e70c699ba7992342e7ff8573b09" }
 imgui-sys = { git = "https://github.com/imgui-rs/imgui-rs.git", rev = "2abba18c08fb5e70c699ba7992342e7ff8573b09" }
@@ -67,7 +64,6 @@ opentelemetry_sdk = { git = "https://github.com/open-telemetry/opentelemetry-rus
 pcap = { git = "https://github.com/qrnch-jan/pcap", rev = "0c6ed076c84ef0c63198d384a24d66b737b24e4a" }
 perf-event = { version = "0.4", git = "https://github.com/Nero5023/perf-event.git", rev = "6dae86b6d4807acec081e6dc0a53167f57f8c0f4" }
 perf-event-open-sys = { version = "5.0", git = "https://github.com/Nero5023/perf-event.git", rev = "6dae86b6d4807acec081e6dc0a53167f57f8c0f4" }
-pest_consume_macros = { git = "https://github.com/fbsource/pest_consume", rev = "d71e4813aaf5514b8340d2970b3a717e1cf2ea45" }
 plexi-core = { version = "0.1.2", git = "https://github.com/markbt/plexi", rev = "9d459b7fb26101e5c9c2489c220cbae03d1d7afe" }
 postgres = { git = "https://github.com/neondatabase/rust-postgres", rev = "f3cf448febde5fd298071d54d568a9c875a7a62b" }
 prettytable-rs = { git = "https://github.com/asm89/prettytable-rs", rev = "d5e2a480c02b0c4be8d61f4f3a9039c841376433" }
@@ -76,9 +72,9 @@ quiche = { git = "https://github.com/shayne-fletcher/quiche", rev = "5b2fd7d463c
 quickcheck_async = { git = "https://github.com/markbt/quickcheck_async", rev = "76b13525ca93e0725e757f841fc6ccab8bae1913" }
 re_redap_browser-0-40 = { package = "re_redap_browser", git = "https://github.com/a7or/rerun.git", rev = "84d2dc3c159fb832c48aa90d3305f36da3b58312" }
 re_viewer-0-40 = { package = "re_viewer", git = "https://github.com/a7or/rerun.git", rev = "84d2dc3c159fb832c48aa90d3305f36da3b58312" }
-riscv = { git = "https://github.com/rust-embedded/riscv", rev = "c2c9c7b77091a43b64bf0fd6a876c81a29438cf5" }
-riscv-macros = { git = "https://github.com/rust-embedded/riscv", rev = "c2c9c7b77091a43b64bf0fd6a876c81a29438cf5" }
-riscv-types = { git = "https://github.com/rust-embedded/riscv", rev = "c2c9c7b77091a43b64bf0fd6a876c81a29438cf5" }
+riscv = { git = "https://github.com/rust-embedded/riscv", rev = "de35274d4cd7e7eb01e3c11a3f33e8637f0e444f" }
+riscv-macros = { git = "https://github.com/rust-embedded/riscv", rev = "de35274d4cd7e7eb01e3c11a3f33e8637f0e444f" }
+riscv-types = { git = "https://github.com/rust-embedded/riscv", rev = "de35274d4cd7e7eb01e3c11a3f33e8637f0e444f" }
 rust-stemmers = { git = "https://github.com/fbsource/rust-stemmers", rev = "3b2545218f76e797baecbf91fa1cbd2c0db60726" }
 rustls-native-certs = { git = "https://github.com/rustls/rustls-native-certs", rev = "9734b4cc0bfa88224e0fc49867abafa1c56fa28d" }
 spm_precompiled = { version = "0.1.4", git = "https://github.com/huggingface/spm_precompiled", rev = "6e3ffb3ef2504f38e66273002fca0661da4121cc" }
@@ -126,6 +122,11 @@ rust-stemmers = { git = "https://github.com/fbsource/rust-stemmers", rev = "3b25
 postgres-protocol = { git = "https://github.com/fbsource/rust-postgres", rev = "f3cf448febde5fd298071d54d568a9c875a7a62b" }
 postgres-types = { git = "https://github.com/fbsource/rust-postgres", rev = "f3cf448febde5fd298071d54d568a9c875a7a62b" }
 tokio-postgres = { git = "https://github.com/fbsource/rust-postgres", rev = "f3cf448febde5fd298071d54d568a9c875a7a62b" }
+
+[patch."https://github.com/vllm-project/vllm"]
+vllm-chat = { git = "https://github.com/fbsource/vllm.git", rev = "af99806d146d1a3f8956ab037997550055f88481" }
+vllm-text = { git = "https://github.com/fbsource/vllm.git", rev = "af99806d146d1a3f8956ab037997550055f88481" }
+vllm-tokenizer = { git = "https://github.com/fbsource/vllm.git", rev = "af99806d146d1a3f8956ab037997550055f88481" }
 
 [patch."https://github.com/wez/finl_unicode.git"]
 finl_unicode = { git = "https://github.com/dahosek/finl_unicode.git", rev = "a1892f26245529f2ef3877a9ebd610c96cec07a6" }

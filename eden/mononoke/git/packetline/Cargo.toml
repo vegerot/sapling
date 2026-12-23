@@ -12,17 +12,17 @@ name = "packetline_test"
 path = "test/packetline_test.rs"
 
 [dependencies]
-faster-hex = "2.0.0"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+faster-hex = "2.1.0"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 
 [dev-dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 fbinit = { version = "0.2.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 fbinit-tokio = { version = "0.1.2", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 mononoke_macros = { version = "0.1.0", path = "../../common/mononoke_macros" }
-pin-project = "1.1.13"
+pin-project = "1.2.0"
 
 [lints]
 workspace = true

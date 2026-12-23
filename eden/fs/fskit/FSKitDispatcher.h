@@ -39,6 +39,9 @@ struct DesiredMetadata;
  * lookup and the entry-creating operations take an fs reference on the
  * returned inode, which the extension returns via reclaim() when the FSItem is
  * reclaimed.
+ *
+ * A caller may let go of the arguments it passes by reference as soon as a
+ * call returns, so an implementation copies what its continuations use.
  */
 class FSKitDispatcher {
  public:
@@ -73,6 +76,16 @@ class FSKitDispatcher {
       PathComponent name,
       const ObjectFetchContextPtr& context) = 0;
 
+  /**
+   * lookup(), except that an implementation may report a missing name as
+   * std::nullopt instead of an ENOENT error. Other errors are still errors.
+   * The default forwards to lookup().
+   */
+  virtual ImmediateFuture<std::optional<LookupRes>> lookupIfExists(
+      InodeNumber dir,
+      PathComponent name,
+      const ObjectFetchContextPtr& context);
+
   virtual ImmediateFuture<std::string> readlink(
       InodeNumber ino,
       const ObjectFetchContextPtr& context) = 0;
@@ -96,11 +109,6 @@ class FSKitDispatcher {
       InodeNumber ino,
       std::unique_ptr<folly::IOBuf> data,
       FileOffset offset,
-      const ObjectFetchContextPtr& context) = 0;
-
-  virtual ImmediateFuture<folly::Unit> fsync(
-      InodeNumber ino,
-      bool datasync,
       const ObjectFetchContextPtr& context) = 0;
 
   /**

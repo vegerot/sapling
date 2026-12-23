@@ -24,6 +24,9 @@ mod commands;
 mod config;
 mod deployment;
 mod facebook;
+mod git_db;
+mod json_path;
+mod reload;
 mod services;
 #[cfg(test)]
 mod test_util;
@@ -71,6 +74,11 @@ enum Commands {
         #[command(subcommand)]
         command: commands::knobs::Commands,
     },
+    /// Inspect and modify the local ACL file
+    Acls {
+        #[command(subcommand)]
+        command: commands::acls::Commands,
+    },
     /// Start services (slapi, scs and git by default); waits until each is up
     Start(commands::start::StartArgs),
     /// Stop services (every running service by default)
@@ -95,8 +103,16 @@ enum Commands {
     Testtool(commands::passthrough::Args),
     /// Run scsc against the local deployment's SCS server
     Scsc(commands::passthrough::Args),
+    /// Run gitimport with the local deployment's config flags
+    Gitimport(commands::passthrough::Args),
+    /// Run gitexport with the local deployment's config flags
+    Gitexport(commands::passthrough::Args),
+    /// Run the git bundle generator with the local deployment's config flags (Meta builds)
+    GitBundleGenerator(commands::passthrough::Args),
     /// Print the port a service is bound to
     Port(commands::port::Args),
+    /// Show or set which system takes pushes for a git repo
+    SourceOfTruth(commands::source_of_truth::Args),
     /// Observe server state (waits, debug interfaces)
     Debug {
         #[command(subcommand)]
@@ -108,6 +124,9 @@ enum Commands {
 enum DebugCommand {
     /// SCS debug interfaces
     Scs(commands::debug::ScsArgs),
+    /// Wait until running services have applied changes to their config,
+    /// ACLs or knobs (every reload when no NAME is given)
+    Reload(commands::debug::ReloadArgs),
 }
 
 fn main() -> Result<ExitCode> {
@@ -125,6 +144,9 @@ fn main() -> Result<ExitCode> {
         }
         Commands::Knobs { command } => {
             commands::knobs::run(&find_deployment(cli.deployment_dir)?, command)
+        }
+        Commands::Acls { command } => {
+            commands::acls::run(&find_deployment(cli.deployment_dir)?, command)
         }
         Commands::Start(args) => {
             commands::start::start(&mut find_deployment(cli.deployment_dir)?, args)
@@ -155,10 +177,28 @@ fn main() -> Result<ExitCode> {
         Commands::Scsc(args) => {
             return commands::passthrough::scsc(&find_deployment(cli.deployment_dir)?, args);
         }
+        Commands::Gitimport(args) => {
+            return commands::passthrough::gitimport(&find_deployment(cli.deployment_dir)?, args);
+        }
+        Commands::Gitexport(args) => {
+            return commands::passthrough::gitexport(&find_deployment(cli.deployment_dir)?, args);
+        }
+        Commands::GitBundleGenerator(args) => {
+            return commands::passthrough::git_bundle_generator(
+                &find_deployment(cli.deployment_dir)?,
+                args,
+            );
+        }
         Commands::Port(args) => commands::port::run(&find_deployment(cli.deployment_dir)?, args),
+        Commands::SourceOfTruth(args) => {
+            commands::source_of_truth::run(&find_deployment(cli.deployment_dir)?, args)
+        }
         Commands::Debug { command } => match command {
             DebugCommand::Scs(args) => {
                 commands::debug::scs(&find_deployment(cli.deployment_dir)?, args)
+            }
+            DebugCommand::Reload(args) => {
+                commands::debug::reload(&find_deployment(cli.deployment_dir)?, args, cli.json)
             }
         },
     };

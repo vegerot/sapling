@@ -52,6 +52,8 @@ use serde_derive::Deserialize;
 use sql::mysql;
 use sql::mysql_async::FromValueError;
 use sql::mysql_async::Value;
+use strum::EnumIter;
+use strum::IntoEnumIterator;
 
 static KNOWN_REGEXES: LazyLock<RwLock<HashMap<String, Arc<Regex>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -470,7 +472,7 @@ pub struct LazyLoadingConfig {
 }
 
 /// Mononoke services for which sharding can be enabled.
-#[derive(Eq, Clone, Debug, PartialEq, Hash)]
+#[derive(Eq, Clone, Debug, PartialEq, Hash, EnumIter)]
 pub enum ShardedService {
     /// Eden / Mononoke Service
     SaplingRemoteApi,
@@ -492,12 +494,8 @@ pub enum ShardedService {
     WalkerValidateAll,
     /// Derived Data Tailer
     DerivedDataTailer,
-    /// Alias Verify
-    AliasVerify,
     /// Diff Service,
     DiffService,
-    /// Draft Commit Deletion,
-    DraftCommitDeletion,
     /// Mononoke Git Server
     MononokeGitServer,
     /// Repo Metadata Logger,
@@ -514,6 +512,13 @@ pub enum ShardedService {
     DerivationPipelineWorker,
     /// Perforce mirror tailer (p4import)
     P4Sync,
+}
+
+impl ShardedService {
+    /// Every sharded service.
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::iter()
+    }
 }
 
 /// Indicates types of commit hashes used in a repo context.
@@ -790,6 +795,10 @@ pub struct DerivedDataTypesConfig {
     /// Types that shouldn't be derived in ephemeral bubbles.
     pub ephemeral_bubbles_disabled_types: HashSet<DerivableType>,
 
+    /// Types read from this config but never derived (FROZEN): one missing for a
+    /// commit is an error.
+    pub frozen_types: HashSet<DerivableType>,
+
     /// Key prefixes for mappings.  These are used to generate unique
     /// mapping keys when rederiving existing derived data types.
     ///
@@ -829,6 +838,16 @@ pub struct DerivedDataTypesConfig {
     /// Maps DerivableType to XDB shard ID. Types in this map store their
     /// mapping in XDB rather than the blobstore.
     pub xdb_mapping_shard_ids: HashMap<DerivableType, usize>,
+}
+
+impl DerivedDataTypesConfig {
+    /// The types this config derives: its types that aren't frozen.
+    pub fn derived_types(&self) -> impl Iterator<Item = DerivableType> + '_ {
+        self.types
+            .iter()
+            .copied()
+            .filter(|derivable_type| !self.frozen_types.contains(derivable_type))
+    }
 }
 
 /// What `GitDeltaManifest` version should be used.
@@ -1349,6 +1368,10 @@ pub struct HookConfig {
     pub options: Option<String>,
     /// Whether this hook is log-only
     pub log_only: bool,
+    /// Whether the other hooks only check changesets this hook accepts. It
+    /// runs before them, and when it rejects a changeset and is not log-only,
+    /// they skip that changeset.
+    pub prerequisite: bool,
     /// The hook's name, as configured.
     pub name: String,
     /// Replacement text for the hook's messages, keyed by message name
@@ -2738,6 +2761,9 @@ pub struct CommitGraphConfig {
     pub scuba_table: Option<String>,
     /// Blobstore key for a preloaded commit graph
     pub preloaded_commit_graph_blobstore_key: Option<String>,
+    /// Whether this job builds the commit graph from the preloaded one, if
+    /// there is a key.
+    pub preload: bool,
     /// Whether to disable commit_graph_v2 queries that specify an empty common set for this repo.
     pub disable_commit_graph_v2_with_empty_common: bool,
 }
@@ -2931,6 +2957,9 @@ pub struct MetadataCacheConfig {
     pub tags_update_mode: Option<MetadataCacheUpdateMode>,
     /// Mode for updating the content refs metadata cache
     pub content_refs_update_mode: Option<MetadataCacheUpdateMode>,
+    /// Whether this job tails the categories of the update modes. A job that
+    /// doesn't reads tags and content refs on demand.
+    pub tailing: bool,
 }
 
 impl MetadataCacheConfig {

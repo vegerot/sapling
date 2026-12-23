@@ -108,6 +108,10 @@ cpp_binary(
         "DEFAULT": [],
         "ovr_config//os:linux": [
             "//eden/common/telemetry/facebook:ods_router_transport",
+            "//eden/common/utils:utils",  # @manual
+            "//eden/fs/store/facebook/cas:cas",
+            "//eden/fs/store/facebook/cas:cas_fetcher",  # @manual
+            "//eden/fs/store/facebook/cas:manifest_interface",
             "//eden/fs/store/facebook/http:http",
             "//eden/fs/telemetry/facebook:activity_recorder",
             "//eden/fs/telemetry/facebook:eden_ods_publisher",
@@ -467,6 +471,7 @@ cpp_library(
         "//eden/fs/utils:mount_info_table",
         "//eden/fs/utils:nfs_socket",
         "//eden/fs/utils:proc_util",
+        "//eden/fs/utils:root_path_matcher",
         "//eden/fs/utils:source_location",
         "//fb303:service_data",
         "//fb303:thread_cached_service_data",
@@ -628,7 +633,7 @@ cpp_library(
         "fbsource//xplat/folly/coro:task",
         "fbsource//xplat/folly/logging:log_level",
         "fbsource//xplat/folly/logging:logging",
-        ":thrift-cpp2-serialization",
+        ":thrift-cpp2-types",
         "//eden/common/utils:utils",
         "//eden/fs/config:config",
         "//eden/fs/model:model",

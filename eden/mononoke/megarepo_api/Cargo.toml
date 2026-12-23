@@ -8,7 +8,7 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 async_once_cell = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 blobstore = { version = "0.1.0", path = "../blobstore" }
@@ -16,7 +16,7 @@ bonsai_git_mapping = { version = "0.1.0", path = "../repo_attributes/bonsai_git_
 bonsai_hg_mapping = { version = "0.1.0", path = "../repo_attributes/bonsai_hg_mapping" }
 bookmarks = { version = "0.1.0", path = "../repo_attributes/bookmarks" }
 bulk_derivation = { version = "0.1.0", path = "../derived_data/bulk_derivation" }
-bytes = { version = "1.12.1", features = ["serde"] }
+bytes = { version = "1.12.2", features = ["serde"] }
 changesets_creation = { version = "0.1.0", path = "../features/changesets_creation" }
 commit_graph = { version = "0.1.0", path = "../repo_attributes/commit_graph/commit_graph" }
 commit_transformation = { version = "0.1.0", path = "../features/commit_transformation/commit_transformation" }
@@ -27,7 +27,7 @@ filestore = { version = "0.1.0", path = "../repo_attributes/filestore" }
 futures = { version = "0.3.34", features = ["async-await", "compat"] }
 futures_retry = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 futures_stats = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
-itertools = "0.15.0"
+itertools = "0.16.0"
 justknobs_ext = { version = "0.1.0", path = "../common/rust/justknobs_ext" }
 manifest = { version = "0.1.0", path = "../manifest" }
 megarepo_config = { version = "0.1.0", path = "megarepo_config" }
@@ -46,9 +46,9 @@ repo_derived_data = { version = "0.1.0", path = "../repo_attributes/repo_derived
 repo_factory = { version = "0.1.0", path = "../repo_factory" }
 repo_identity = { version = "0.1.0", path = "../repo_attributes/repo_identity" }
 repo_update_logger = { version = "0.1.0", path = "../features/repo_update_logger" }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 sorted_vector_map = { version = "0.2.1", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 fbinit = { version = "0.2.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
@@ -61,7 +61,7 @@ scuba_ext = { version = "0.1.0", path = "../common/scuba_ext" }
 tempfile = "3.27.0"
 test_repo_factory = { version = "0.1.0", path = "../repo_factory/test_repo_factory" }
 tests_utils = { version = "0.1.0", path = "../tests/utils" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 
 [lints]
 workspace = true

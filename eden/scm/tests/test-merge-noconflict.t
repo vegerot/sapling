@@ -198,6 +198,23 @@ A conflict-free merge can be the parent of another one
   (both parents must be draft; rebase onto the public commit instead)
   [255]
 
+A tracked file missing from the working copy does not matter either
+  $ rm h
+  $ sl merge --noconflict -m wv --parent $v --parent $w
+  created conflict-free merge * (glob)
+  $ sl status
+  ! h
+  $ sl revert -q h
+
+Where merges are disabled, the hint of a merge that would conflict does not
+name plain merge
+  $ sl goto -q $d
+  $ sl merge --noconflict $e
+  abort: merge of * stopped at conflicts in: (glob)
+   g
+  (rebase one of the commits onto the other to resolve them)
+  [255]
+
 Adding or removing files with amend -A cannot change a conflict-free merge
   $ newclientrepo
   $ drawdag <<'EOS'
@@ -226,3 +243,8 @@ Adding or removing files with amend -A cannot change a conflict-free merge
   [255]
   $ sl cat -r . b
   b (no-eol)
+
+Both flags are listed in the short help
+  $ sl help merge | grep -E '^ +--(noconflict|parent) '
+      --noconflict       commit a conflict-free merge directly, or abort without
+      --parent REV [+]   parent of the conflict-free merge, given twice; the

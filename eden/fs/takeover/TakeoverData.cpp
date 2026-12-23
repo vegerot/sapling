@@ -22,6 +22,7 @@
 #include "eden/common/utils/Bug.h"
 #include "eden/common/utils/Throw.h"
 #include "eden/common/utils/UnixSocket.h"
+#include "eden/fs/eden-config.h"
 
 using apache::thrift::CompactSerializer;
 using folly::IOBuf;
@@ -103,9 +104,16 @@ constexpr uint64_t kRequiredCapabilities = TakeoverCapabilities::FUSE |
     TakeoverCapabilities::CAPABILITY_MATCHING |
     TakeoverCapabilities::INCLUDE_HEADER_SIZE |
     TakeoverCapabilities::CHUNKED_MESSAGE;
+
+#ifdef EDEN_HAVE_FSKIT
+constexpr uint64_t kFsKitCapabilities = TakeoverCapabilities::FSKIT;
+#else
+constexpr uint64_t kFsKitCapabilities = 0;
+#endif
 } // namespace
 
-const uint64_t kSupportedCapabilities = kRequiredCapabilities;
+const uint64_t kSupportedCapabilities =
+    kRequiredCapabilities | kFsKitCapabilities;
 
 std::optional<int32_t> TakeoverData::computeCompatibleVersion(
     const std::set<int32_t>& versions,
@@ -438,6 +446,18 @@ IOBuf TakeoverData::serializeThrift(uint64_t protocolCapabilities) {
       }
       serializedMount.fskitRpcVersion() = fskitChannelInfo->protocolVersion;
       serializedMount.fskitRpcFeatures() = fskitChannelInfo->features;
+      const auto& unread = fskitChannelInfo->unreadBytes;
+      const auto& sequences = fskitChannelInfo->invalidationSequences;
+      const auto& limits = fskitChannelInfo->limits;
+      SerializedFSKitSession session;
+      session.unreadBytes() = std::string{unread.begin(), unread.end()};
+      session.nextInvalidationSequence() = sequences.next;
+      session.lastSentInvalidationSequence() = sequences.lastSent;
+      session.acknowledgedInvalidationSequence() = sequences.acknowledged;
+      session.maximumFrameBytes() = limits.frameBytes;
+      session.maximumReadBytes() = limits.readBytes;
+      session.maximumWriteBytes() = limits.writeBytes;
+      serializedMount.fskitSession() = std::move(session);
     }
 
     serializedMount.inodeMap() = mount.inodeMap;
@@ -558,18 +578,37 @@ TakeoverData TakeoverData::deserializeThriftMounts(
       case TakeoverMountProtocol::FSKIT: {
         if (!serializedMount.fskitRpcVersion().has_value() ||
             !serializedMount.fskitRpcFeatures().has_value() ||
+            !serializedMount.fskitSession().has_value() ||
             *serializedMount.fskitRpcVersion() == 0) {
           throwf<std::runtime_error>(
               "invalid FSKit RPC takeover state for mount {}",
               *serializedMount.mountPath());
         }
+        const auto& session = *serializedMount.fskitSession();
+        const auto& unread = *session.unreadBytes();
         data.mountPoints.emplace_back(
             canonicalPath(*serializedMount.mountPath()),
             canonicalPath(*serializedMount.stateDirectory()),
             FSKitChannelData{
-                folly::File{},
-                *serializedMount.fskitRpcVersion(),
-                *serializedMount.fskitRpcFeatures()},
+                .fd = folly::File{},
+                .protocolVersion = *serializedMount.fskitRpcVersion(),
+                .features = *serializedMount.fskitRpcFeatures(),
+                .unreadBytes =
+                    std::vector<uint8_t>{unread.begin(), unread.end()},
+                .invalidationSequences =
+                    FSKitInvalidationSequences{
+                        .next = *session.nextInvalidationSequence(),
+                        .lastSent = *session.lastSentInvalidationSequence(),
+                        .acknowledged =
+                            *session.acknowledgedInvalidationSequence(),
+                    },
+                .limits =
+                    FSKitRpcLimits{
+                        .frameBytes = *session.maximumFrameBytes(),
+                        .readBytes = *session.maximumReadBytes(),
+                        .writeBytes = *session.maximumWriteBytes(),
+                    },
+            },
             std::move(*serializedMount.inodeMap()));
         break;
       }

@@ -13,7 +13,7 @@
 #include <folly/coro/GtestHelpers.h>
 #include <folly/coro/Invoke.h>
 #include <folly/executors/ManualExecutor.h>
-#include <folly/test/TestUtils.h>
+#include <folly/testing/TestUtils.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -31,6 +31,7 @@
 #include "eden/fs/store/ObjectFetchContext.h"
 #include "eden/fs/testharness/FakeTreeBuilder.h"
 #include "eden/fs/testharness/InodeUnloader.h"
+#include "eden/fs/testharness/StoredObject.h"
 #include "eden/fs/testharness/TestChecks.h"
 #include "eden/fs/testharness/TestMount.h"
 
@@ -531,7 +532,7 @@ void verifyTreeState(
           virtualInode.getDtype() == dtype_t::Regular) {
         // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
         auto sha1Fut =
-            folly::coro::co_invoke([&]() -> folly::coro::Task<Hash20> {
+            folly::coro::co_invoke([&]() -> folly::coro::movable_task<Hash20> {
               co_return co_await virtualInode.co_getSHA1(
                   expected.path,
                   mount.getEdenMount()->getObjectStore(),
@@ -541,7 +542,7 @@ void verifyTreeState(
                 .via(mount.getServerExecutor().get());
         // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
         auto sha1AttrFut =
-            folly::coro::co_invoke([&]() -> folly::coro::Task<Hash20> {
+            folly::coro::co_invoke([&]() -> folly::coro::movable_task<Hash20> {
               auto attrs = co_await virtualInode.co_getEntryAttributes(
                   ENTRY_ATTRIBUTE_SHA1,
                   expected.path,
@@ -566,7 +567,7 @@ void verifyTreeState(
           virtualInode.getDtype() == dtype_t::Regular) {
         // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
         auto blake3Fut =
-            folly::coro::co_invoke([&]() -> folly::coro::Task<Hash32> {
+            folly::coro::co_invoke([&]() -> folly::coro::movable_task<Hash32> {
               co_return co_await virtualInode.co_getBlake3(
                   expected.path,
                   mount.getEdenMount()->getObjectStore(),
@@ -576,7 +577,7 @@ void verifyTreeState(
                 .via(mount.getServerExecutor().get());
         // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
         auto blake3AttrFut =
-            folly::coro::co_invoke([&]() -> folly::coro::Task<Hash32> {
+            folly::coro::co_invoke([&]() -> folly::coro::movable_task<Hash32> {
               auto attrs = co_await virtualInode.co_getEntryAttributes(
                   ENTRY_ATTRIBUTE_BLAKE3,
                   expected.path,
@@ -601,16 +602,17 @@ void verifyTreeState(
           virtualInode.getDtype() == dtype_t::Regular) {
         // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
         auto auxDataFut =
-            folly::coro::co_invoke([&]() -> folly::coro::Task<EntryAttributes> {
-              co_return co_await virtualInode.co_getEntryAttributes(
-                  ENTRY_ATTRIBUTE_SIZE | ENTRY_ATTRIBUTE_SHA1 |
-                      ENTRY_ATTRIBUTE_SOURCE_CONTROL_TYPE |
-                      ENTRY_ATTRIBUTE_BLAKE3 | ENTRY_ATTRIBUTE_DIGEST_SIZE,
-                  expected.path,
-                  mount.getEdenMount()->getObjectStore(),
-                  mount.getEdenMount()->getLastCheckoutTime().toTimespec(),
-                  ObjectFetchContext::getNullContext());
-            })
+            folly::coro::co_invoke(
+                [&]() -> folly::coro::movable_task<EntryAttributes> {
+                  co_return co_await virtualInode.co_getEntryAttributes(
+                      ENTRY_ATTRIBUTE_SIZE | ENTRY_ATTRIBUTE_SHA1 |
+                          ENTRY_ATTRIBUTE_SOURCE_CONTROL_TYPE |
+                          ENTRY_ATTRIBUTE_BLAKE3 | ENTRY_ATTRIBUTE_DIGEST_SIZE,
+                      expected.path,
+                      mount.getEdenMount()->getObjectStore(),
+                      mount.getEdenMount()->getLastCheckoutTime().toTimespec(),
+                      ObjectFetchContext::getNullContext());
+                })
                 .semi()
                 .via(mount.getServerExecutor().get());
         mount.drainServerExecutor();
@@ -636,15 +638,15 @@ void verifyTreeState(
         auto lastCheckoutTime =
             mount.getEdenMount()->getLastCheckoutTime().toTimespec();
         // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
-        auto stFut =
-            folly::coro::co_invoke([&]() -> folly::coro::Task<struct stat> {
-              co_return co_await virtualInode.co_stat(
-                  lastCheckoutTime,
-                  mount.getEdenMount()->getObjectStore(),
-                  ObjectFetchContext::getNullContext());
-            })
-                .semi()
-                .via(mount.getServerExecutor().get());
+        auto stFut = folly::coro::co_invoke(
+                         [&]() -> folly::coro::movable_task<struct stat> {
+                           co_return co_await virtualInode.co_stat(
+                               lastCheckoutTime,
+                               mount.getEdenMount()->getObjectStore(),
+                               ObjectFetchContext::getNullContext());
+                         })
+                         .semi()
+                         .via(mount.getServerExecutor().get());
         mount.drainServerExecutor();
         auto st = std::move(stFut).get(0ms);
 
@@ -701,7 +703,7 @@ TEST(VirtualInodeTest, findDoesNotChangeState) {
   VERIFY_TREE(flags);
 }
 
-folly::coro::Task<void> testRootDirAChildren(TestMount& mount) {
+folly::coro::movable_task<void> testRootDirAChildren(TestMount& mount) {
   auto virtualInode = mount.getVirtualInode(RelativePathPiece{"root_dirA"});
   EXPECT_TRUE(virtualInode.isDirectory());
 
@@ -719,7 +721,7 @@ folly::coro::Task<void> testRootDirAChildren(TestMount& mount) {
 
 #ifndef _WIN32
 namespace {
-folly::coro::Task<timespec> co_statMtime(
+folly::coro::movable_task<timespec> co_statMtime(
     TestMount& mount,
     folly::StringPiece path) {
   const auto virtualInode = mount.getVirtualInode(path);
@@ -1269,16 +1271,17 @@ TEST(VirtualInodeTest, getEntryAttributesAttributeError) {
 
   // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
   auto attributesFuture =
-      folly::coro::co_invoke([&]() -> folly::coro::Task<EntryAttributes> {
-        co_return co_await virtualInode.co_getEntryAttributes(
-            ENTRY_ATTRIBUTE_SIZE | ENTRY_ATTRIBUTE_SHA1 |
-                ENTRY_ATTRIBUTE_SOURCE_CONTROL_TYPE |
-                ENTRY_ATTRIBUTE_DIGEST_SIZE,
-            RelativePathPiece{"root_dirA"},
-            mount.getEdenMount()->getObjectStore(),
-            mount.getEdenMount()->getLastCheckoutTime().toTimespec(),
-            ObjectFetchContext::getNullContext());
-      })
+      folly::coro::co_invoke(
+          [&]() -> folly::coro::movable_task<EntryAttributes> {
+            co_return co_await virtualInode.co_getEntryAttributes(
+                ENTRY_ATTRIBUTE_SIZE | ENTRY_ATTRIBUTE_SHA1 |
+                    ENTRY_ATTRIBUTE_SOURCE_CONTROL_TYPE |
+                    ENTRY_ATTRIBUTE_DIGEST_SIZE,
+                RelativePathPiece{"root_dirA"},
+                mount.getEdenMount()->getObjectStore(),
+                mount.getEdenMount()->getLastCheckoutTime().toTimespec(),
+                ObjectFetchContext::getNullContext());
+          })
           .semi()
           .via(mount.getServerExecutor().get());
   mount.drainServerExecutor();
@@ -1598,6 +1601,54 @@ CO_TEST(VirtualInodeTest, co_getChildrenAttributesPropagatesPerChildErrors) {
     }
   }
   EXPECT_TRUE(sawSibling);
+}
+
+// A child directory's type and object id come from its parent's entry, so
+// listing them must not wait for the child's tree.
+TEST(VirtualInodeTest, getChildrenAttributesDoesNotFetchChildTrees) {
+  TestFileDatabase files;
+  FakeTreeBuilder builder;
+  files.build(builder);
+  auto mount = TestMount{builder, false};
+  builder.setReady("root_dirB");
+  auto edenMount = mount.getEdenMount();
+  auto expectedId = builder.getStoredTree("root_dirB/child1_dirB1"_relpath)
+                        ->get()
+                        .getObjectId();
+
+  auto checkListing = [&](VirtualInode virtualInode) {
+    auto future =
+        // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
+        folly::coro::co_invoke(
+            [&]() -> folly::coro::movable_task<std::vector<
+                      std::pair<PathComponent, folly::Try<EntryAttributes>>>> {
+              co_return co_await virtualInode.co_getChildrenAttributes(
+                  ENTRY_ATTRIBUTE_SOURCE_CONTROL_TYPE |
+                      ENTRY_ATTRIBUTE_OBJECT_ID,
+                  RelativePath{"root_dirB"},
+                  edenMount->getObjectStore(),
+                  edenMount->getLastCheckoutTime().toTimespec(),
+                  ObjectFetchContext::getNullContext());
+            })
+            .semi()
+            .via(mount.getServerExecutor().get());
+    mount.drainServerExecutor();
+    ASSERT_TRUE(future.isReady());
+    bool sawDir = false;
+    for (auto& [name, attributes] : std::move(future).get(0ms)) {
+      if (name == "child1_dirB1"_pc) {
+        sawDir = true;
+        EXPECT_EQ(attributes.value().type.value().value(), TreeEntryType::TREE);
+        EXPECT_EQ(attributes.value().objectId.value().value(), expectedId);
+      }
+    }
+    EXPECT_TRUE(sawDir);
+  };
+
+  // Unloaded parent directory, then loaded with unloaded children.
+  checkListing(mount.getVirtualInode("root_dirB"));
+  mount.getTreeInode("root_dirB");
+  checkListing(mount.getVirtualInode("root_dirB"));
 }
 
 TEST(VirtualInodeTest, verifyTreeWithSHA1) {

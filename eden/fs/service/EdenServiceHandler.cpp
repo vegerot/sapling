@@ -112,6 +112,7 @@
 #include "eden/fs/utils/MountInfoTable.h"
 #include "eden/fs/utils/NotImplemented.h"
 #include "eden/fs/utils/ProcUtil.h"
+#include "eden/fs/utils/RootPathMatcher.h"
 #include "eden/fs/utils/SourceLocation.h"
 
 using folly::Future;
@@ -177,7 +178,7 @@ void setPathAclLookupError(
   }
 }
 
-folly::coro::Task<std::vector<folly::Try<EntryAttributes>>>
+folly::coro::movable_task<std::vector<folly::Try<EntryAttributes>>>
 co_fetchPathAclLookupsForAttributes(
     std::shared_ptr<ObjectStore> objectStore,
     RootId checkedOutRootId,
@@ -962,6 +963,8 @@ EdenServiceHandler::getProcessor() {
 folly::SemiFuture<folly::Unit> EdenServiceHandler::semifuture_mount(
     std::unique_ptr<MountArgument> argument) {
   auto helper = INSTRUMENT_THRIFT_CALL(INFO, (*argument->mountPoint()));
+  auto& context = helper->getThriftFetchContext();
+  context.fillClientRequestInfo(argument->cri());
   server_->noteActivity("mount");
   return wrapImmediateFuture(
              std::move(helper),
@@ -974,7 +977,13 @@ folly::SemiFuture<folly::Unit> EdenServiceHandler::semifuture_mount(
                    mountPoint, edenClientPath);
 
                return server_
-                   ->mount(std::move(initialConfig), *argument->readOnly())
+                   ->mount(
+                       std::move(initialConfig),
+                       *argument->readOnly(),
+                       [](auto) {},
+                       std::nullopt,
+                       /*quiet=*/false,
+                       *context.getRequestInfo())
                    .unit();
              }).thenError([this](const folly::exception_wrapper& ex) {
                auto outcome = ErrorLogOutcome::Disabled;
@@ -1091,7 +1100,10 @@ void EdenServiceHandler::listMounts(std::vector<MountInfo>& results) {
     info.edenClientPath() = absolutePathToThrift(
         edenMount->getCheckoutConfig()->getClientDirectory());
     info.state() = edenMount->getState();
-    info.backingRepoPath() = edenMount->getCheckoutConfig()->getRepoSource();
+    const auto& repoSource = edenMount->getCheckoutConfig()->getRepoSource();
+    if (!repoSource.empty()) {
+      info.backingRepoPath() = repoSource;
+    }
     if (auto* fsChannel = edenMount->getFsChannel()) {
       info.fsChannelType() = fsChannel->getName();
 #ifdef __linux__
@@ -1118,7 +1130,7 @@ void EdenServiceHandler::listMounts(std::vector<MountInfo>& results) {
   }
 }
 
-folly::coro::Task<std::unique_ptr<std::vector<CheckoutConflict>>>
+folly::coro::movable_task<std::unique_ptr<std::vector<CheckoutConflict>>>
 EdenServiceHandler::co_checkOutRevision(
     std::unique_ptr<std::string> mountPoint,
     std::unique_ptr<std::string> hash,
@@ -1293,7 +1305,8 @@ ImmediateFuture<folly::Unit> waitForPendingWrites(
   return ImmediateFuture{
       // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
       folly::coro::co_invoke(
-          [](auto&& mountPtr, auto&& sync) -> folly::coro::Task<folly::Unit> {
+          [](auto&& mountPtr,
+             auto&& sync) -> folly::coro::movable_task<folly::Unit> {
             co_await co_waitForPendingWrites(*mountPtr, sync);
             co_return folly::unit;
           },
@@ -1361,7 +1374,7 @@ EdenServiceHandler::getBlake3Impl(
   co_return out;
 }
 
-folly::coro::Task<std::unique_ptr<std::vector<Blake3Result>>>
+folly::coro::movable_task<std::unique_ptr<std::vector<Blake3Result>>>
 EdenServiceHandler::co_getBlake3(
     std::unique_ptr<std::string> mountPoint,
     std::unique_ptr<std::vector<std::string>> paths,
@@ -1418,7 +1431,7 @@ EdenServiceHandler::getDigestHashImpl(
   co_return out;
 }
 
-folly::coro::Task<std::unique_ptr<std::vector<DigestHashResult>>>
+folly::coro::movable_task<std::unique_ptr<std::vector<DigestHashResult>>>
 EdenServiceHandler::co_getDigestHash(
     std::unique_ptr<std::string> mountPoint,
     std::unique_ptr<std::vector<std::string>> paths,
@@ -1467,7 +1480,7 @@ EdenServiceHandler::getSHA1Impl(
   co_return out;
 }
 
-folly::coro::Task<std::unique_ptr<std::vector<SHA1Result>>>
+folly::coro::movable_task<std::unique_ptr<std::vector<SHA1Result>>>
 EdenServiceHandler::co_getSHA1(
     std::unique_ptr<string> mountPoint,
     std::unique_ptr<vector<string>> paths,
@@ -2788,76 +2801,6 @@ buildIncludedAndExcludedRoots(
       std::move(outIncludedRoots), std::move(outExcludedRoots));
 }
 
-/*
- * Determines if a given path should be returned based on the includedRoots and
- * excludedRoots provided by the caller of changesSinceV2.
- *
- */
-bool isPathIncluded(
-    const std::vector<RelativePath>& includedRoots,
-    const std::vector<RelativePath>& excludedRoots,
-    const std::vector<std::string>& includedSuffixes,
-    const std::vector<std::string>& excludedSuffixes,
-    const RelativePath& path,
-    dtype_t type,
-    CaseSensitivity caseSensitivity = CaseSensitivity::Sensitive) {
-  if (!includedRoots.empty()) {
-    bool included = false;
-    // test to see if path matches includedRoots - include the path
-    for (const auto& includedRoot : includedRoots) {
-      if (isPathPieceEqual(includedRoot, path, caseSensitivity) ||
-          includedRoot.isParentDirOf(path, caseSensitivity)) {
-        included = true;
-        break;
-      }
-    }
-
-    // includedRoots not empty and no match - do not include the path
-    if (!included) {
-      return false;
-    }
-  }
-
-  // Ignore suffixes for directory changes
-  if (!includedSuffixes.empty() && type != dtype_t::Dir) {
-    bool included = false;
-    // test to see if path matches includedSuffixes - include the path
-    for (const auto& includedSuffix : includedSuffixes) {
-      if (ends_with(path.asString(), includedSuffix)) {
-        included = true;
-        break;
-      }
-    }
-
-    // includedSuffixes not empty and no match - do not include the path
-    if (!included) {
-      return false;
-    }
-  }
-
-  // if exclude filter is not empty
-  if (!excludedRoots.empty()) {
-    // test to see if path matches excludedRoots - exclude the path
-    for (const auto& excludedRoot : excludedRoots) {
-      if (isPathPieceEqual(excludedRoot, path, caseSensitivity) ||
-          excludedRoot.isParentDirOf(path, caseSensitivity)) {
-        return false;
-      }
-    }
-  }
-
-  if (!excludedSuffixes.empty() && type != dtype_t::Dir) {
-    for (const auto& excludedSuffix : excludedSuffixes) {
-      if (ends_with(path.asString(), excludedSuffix)) {
-        return false;
-      }
-    }
-  }
-
-  // Path should be included
-  return true;
-}
-
 ScopeMove classifyScopeMove(
     RelativePathPiece from,
     RelativePathPiece to,
@@ -2983,7 +2926,7 @@ void EdenServiceHandler::sync_changesSinceV2(
     auto maxNumberOfChanges = config->notifyMaxNumberOfChanges.getValue();
     auto notificationsStateDirectory =
         config->notificationsStateDirectory.getValue();
-    auto includedAndExcludedRoots = buildIncludedAndExcludedRoots(
+    auto [include, exclude] = buildIncludedAndExcludedRoots(
         includeVCSRoots,
         includeStateChanges,
         config->vcsDirectories.getValue(),
@@ -2991,28 +2934,35 @@ void EdenServiceHandler::sync_changesSinceV2(
         excludedRoots,
         root,
         notificationsStateDirectory);
-    auto includedAndExcludedSuffixes =
-        std::make_pair(includedSuffixes, excludedSuffixes);
+    const auto caseSensitivity = mount.getCheckoutConfig()->getCaseSensitive();
+    const RootPathMatcher rootMatcher{include, exclude, caseSensitivity};
+    const auto isPathIncluded = [&](RelativePathPiece path, dtype_t type) {
+      return rootMatcher.matchesPath(path) &&
+          (type == dtype_t::Dir ||
+           matchesPathSuffixes(
+               path.view(), includedSuffixes, excludedSuffixes));
+    };
 
     // excludedRoots takes precedence, so a directory rename only matters to
     // the included roots that are not excluded.
-    const auto caseSensitivity = mount.getCheckoutConfig()->getCaseSensitive();
+    const RootPathMatcher excludeMatcher{{}, exclude, caseSensitivity};
     std::vector<RelativePath> watchedRoots;
     std::copy_if(
-        includedAndExcludedRoots.first.begin(),
-        includedAndExcludedRoots.first.end(),
+        include.begin(),
+        include.end(),
         std::back_inserter(watchedRoots),
         [&](const RelativePath& includedRoot) {
-          return isPathIncluded(
-              {},
-              includedAndExcludedRoots.second,
-              {},
-              {},
-              includedRoot,
-              dtype_t::Dir,
-              caseSensitivity);
+          return excludeMatcher.matchesPath(includedRoot);
         });
 
+    uint64_t numChanges = 0;
+    // Keep classifying after overflow: an older directory rename can still
+    // determine the loss reason. Only build notifications that fit.
+    const auto countChange = [&](uint64_t& count) {
+      ++count;
+      ++numChanges;
+      return numChanges <= maxNumberOfChanges;
+    };
     bool lostDirectoryRename = false;
     const auto relativeToRoot = [root](RelativePathPiece path) {
       return path.substr(root.view().size() + 1);
@@ -3039,6 +2989,10 @@ void EdenServiceHandler::sync_changesSinceV2(
             toSequence = current.sequenceID;
           }
 
+          const auto passesFilters = [&](const RelativePath& path) {
+            return isPathIncluded(path, current.type);
+          };
+
           // A caller without root keeps what the path filters below report.
           if (!root.empty() && current.type == dtype_t::Dir &&
               (current.isPath2Valid || current.isPrjfsDirectoryRename)) {
@@ -3052,20 +3006,14 @@ void EdenServiceHandler::sync_changesSinceV2(
                 lostDirectoryRename = true;
                 return false;
               case ScopeMove::WithinRoot: {
-                const auto passesFilters = [&](const RelativePath& path) {
-                  return isPathIncluded(
-                      includedAndExcludedRoots.first,
-                      includedAndExcludedRoots.second,
-                      includedAndExcludedSuffixes.first,
-                      includedAndExcludedSuffixes.second,
-                      path,
-                      current.type);
-                };
                 if (current.info2.existedBefore &&
                     (passesFilters(current.path1) ||
                      passesFilters(current.path2))) {
                   // The path filters below report this as Replaced.
                   break;
+                }
+                if (!countChange(numRenamedDirectory)) {
+                  return true;
                 }
                 DirectoryRenamed directoryRenamed;
                 directoryRenamed.from() =
@@ -3077,7 +3025,6 @@ void EdenServiceHandler::sync_changesSinceV2(
                 ChangeNotification change;
                 change.largeChange() = std::move(largeChange);
                 result.changes()->push_back(std::move(change));
-                numRenamedDirectory += 1;
                 return true;
               }
               case ScopeMove::None:
@@ -3099,73 +3046,38 @@ void EdenServiceHandler::sync_changesSinceV2(
                 "Eden notifications file event at path {}",
                 current.path1.asString());
             const auto& info = current.info1;
-            ChangeNotification change;
-            StateChangeNotification stateChange;
-            if (ends_with(current.path1.asString(), ".notify")) {
-              if (!info.existedBefore) {
-                StateEntered stateEntered;
-                XLOGF(
-                    DBG3,
-                    "Entered notifications state {}",
-                    current.path1.stem().asString());
-                stateEntered.name() = current.path1.stem().asString();
-                stateChange.stateEntered() = std::move(stateEntered);
-              } else if (!info.existedAfter) {
-                StateLeft stateLeft;
-                XLOGF(
-                    DBG3,
-                    "Left notifications state {}",
-                    current.path1.stem().asString());
-                stateLeft.name() = current.path1.stem().asString();
-                stateChange.stateLeft() = std::move(stateLeft);
-              } else {
-                // Modified state file happens on linux platforms immediately
-                // after creation. Ignore it, since it doesn't change the state
-                return true;
-              }
-            } else {
-              // Other changes caused by the locking mechanism. Ignored
-              // Return value = Should continue
+            if (!ends_with(current.path1.asString(), ".notify") ||
+                (info.existedBefore && info.existedAfter)) {
               return true;
             }
-            if (includeStateChanges) {
-              StateChangeNotification stateChangeCopy =
-                  StateChangeNotification(stateChange);
-              change.stateChange() = std::move(stateChange);
-              result.changes()->push_back(std::move(change));
-              numStateChanges += 1;
+            XLOGF(
+                DBG3,
+                "{} notifications state {}",
+                info.existedBefore ? "Left" : "Entered",
+                current.path1.stem().asString());
+            if (includeStateChanges && countChange(numStateChanges)) {
+              auto& stateChange =
+                  result.changes()->emplace_back().stateChange().emplace();
+              if (!info.existedBefore) {
+                stateChange.stateEntered().emplace().name() =
+                    current.path1.stem().asString();
+              } else {
+                stateChange.stateLeft().emplace().name() =
+                    current.path1.stem().asString();
+              }
             }
-            // Return value = Should continue
             return true;
           }
 
           // Changes can effect either path1 or both paths
           // Determine if path1 pass the filters and default path2 to not
-          bool includePath1 = isPathIncluded(
-              includedAndExcludedRoots.first,
-              includedAndExcludedRoots.second,
-              includedAndExcludedSuffixes.first,
-              includedAndExcludedSuffixes.second,
-              current.path1,
-              current.type);
+          bool includePath1 = passesFilters(current.path1);
           bool includePath2 = false;
-
-          ChangeNotification change;
-          LargeChangeNotification largeChange;
-          SmallChangeNotification smallChange;
 
           if (current.isPath2Valid) {
             // Determine if path2 passes filters, but only if path1 one
             // doesn't to avoid an extra lookup
-            includePath2 = includePath1
-                ? false
-                : isPathIncluded(
-                      includedAndExcludedRoots.first,
-                      includedAndExcludedRoots.second,
-                      includedAndExcludedSuffixes.first,
-                      includedAndExcludedSuffixes.second,
-                      current.path2,
-                      current.type);
+            includePath2 = !includePath1 && passesFilters(current.path2);
 
             if (includePath1 || includePath2) {
               const auto& info = current.info2;
@@ -3179,8 +3091,8 @@ void EdenServiceHandler::sync_changesSinceV2(
               RelativePathPiece pathString2 = current.path2;
 
               // If root is empty, returns true if pathString is not also empty
-              bool path1InRoot = pathString1.isSubDirOf(root);
-              bool path2InRoot = pathString2.isSubDirOf(root);
+              bool path1InRoot = pathString1.isSubDirOf(root, caseSensitivity);
+              bool path2InRoot = pathString2.isSubDirOf(root, caseSensitivity);
 
               // if state change, skip over root handling
               if (!root.empty()) {
@@ -3188,7 +3100,8 @@ void EdenServiceHandler::sync_changesSinceV2(
                 // to exclude it from a root
                 // This is to match watchman's behavior regarding
                 // relative roots.
-                if (pathString1 == root || pathString2 == root) {
+                if (isPathPieceEqual(pathString1, root, caseSensitivity) ||
+                    isPathPieceEqual(pathString2, root, caseSensitivity)) {
                   // Return value ignored here
                   return true;
                 }
@@ -3205,46 +3118,43 @@ void EdenServiceHandler::sync_changesSinceV2(
               // rename inside of root does not need more than that.
               const bool bothInRoot = path1InRoot && path2InRoot;
               const bool path2Included = includePath2 ||
-                  (includePath1 && !bothInRoot &&
-                   isPathIncluded(
-                       includedAndExcludedRoots.first,
-                       includedAndExcludedRoots.second,
-                       includedAndExcludedSuffixes.first,
-                       includedAndExcludedSuffixes.second,
-                       current.path2,
-                       current.type));
+                  (includePath1 && !bothInRoot && passesFilters(current.path2));
               // Outside of root, the caller only sees a rename when both paths
               // pass the filters.
               const bool bothIncludedOutsideRoot =
                   !path1InRoot && !path2InRoot && includePath1 && path2Included;
               if (bothInRoot || bothIncludedOutsideRoot) {
+                const bool isDirectoryRename =
+                    current.type == dtype_t::Dir && !info.existedBefore;
+                if (!countChange(
+                        isDirectoryRename ? numRenamedDirectory
+                                          : numSmallChanges)) {
+                  return true;
+                }
+                auto& change = result.changes()->emplace_back();
                 if (info.existedBefore) {
                   // Replaced
                   Replaced replaced;
                   replaced.from() = pathString1.asString();
                   replaced.to() = pathString2.asString();
                   replaced.fileType() = static_cast<Dtype>(current.type);
-                  smallChange.replaced() = std::move(replaced);
-                  change.smallChange() = std::move(smallChange);
-                  numSmallChanges += 1;
+                  change.smallChange().emplace().replaced() =
+                      std::move(replaced);
                 } else {
                   // Renamed
-                  if (current.type == dtype_t::Dir) {
+                  if (isDirectoryRename) {
                     DirectoryRenamed directoryRenamed;
                     directoryRenamed.from() = pathString1.asString();
                     directoryRenamed.to() = pathString2.asString();
-                    largeChange.directoryRenamed() =
+                    change.largeChange().emplace().directoryRenamed() =
                         std::move(directoryRenamed);
-                    change.largeChange() = std::move(largeChange);
-                    numRenamedDirectory += 1;
                   } else {
                     Renamed renamed;
                     renamed.from() = pathString1.asString();
                     renamed.to() = pathString2.asString();
                     renamed.fileType() = static_cast<Dtype>(current.type);
-                    smallChange.renamed() = std::move(renamed);
-                    change.smallChange() = std::move(smallChange);
-                    numSmallChanges += 1;
+                    change.smallChange().emplace().renamed() =
+                        std::move(renamed);
                   }
                 }
               } else {
@@ -3259,7 +3169,7 @@ void EdenServiceHandler::sync_changesSinceV2(
                 }
                 // Report each path that passes the filters on its own.
                 // Changes are collected newest first, so path2 goes first.
-                if (path2Included) {
+                if (path2Included && countChange(numSmallChanges)) {
                   // File was renamed or replaced to a path the caller
                   // watches. Report change as added (if renamed) or modified
                   // (if replaced).
@@ -3279,18 +3189,18 @@ void EdenServiceHandler::sync_changesSinceV2(
                   ChangeNotification path2Notification;
                   path2Notification.smallChange() = std::move(path2Change);
                   result.changes()->push_back(std::move(path2Notification));
-                  numSmallChanges += 1;
                 }
-                if (includePath1) {
+                if (includePath1 && countChange(numSmallChanges)) {
                   // File was renamed or replaced from a path the caller
                   // watches. Report change as removed.
                   Removed removed;
                   removed.path() = pathString1.asString();
                   removed.fileType() = static_cast<Dtype>(current.type);
-                  smallChange.removed() = std::move(removed);
-                  change.smallChange() = std::move(smallChange);
-                  result.changes()->push_back(std::move(change));
-                  numSmallChanges += 1;
+                  result.changes()
+                      ->emplace_back()
+                      .smallChange()
+                      .emplace()
+                      .removed() = std::move(removed);
                 }
                 // Return value ignored here
                 return true;
@@ -3305,10 +3215,16 @@ void EdenServiceHandler::sync_changesSinceV2(
             // to exclude it from a root
             // This is to match watchman's behavior regarding
             // relative roots.
-            if (!root.empty() && current.path1 == root) {
+            if (!root.empty() &&
+                isPathPieceEqual(current.path1, root, caseSensitivity)) {
               // Return value ignored here
               return true;
             }
+            if (!countChange(numSmallChanges)) {
+              return true;
+            }
+            auto& smallChange =
+                result.changes()->emplace_back().smallChange().emplace();
 
             // If a root is specified, it should be present due to being added
             // to includedRoots. Strip it and the first '/' out
@@ -3318,7 +3234,7 @@ void EdenServiceHandler::sync_changesSinceV2(
             RelativePathPiece pathString = current.path1;
 
             // if state change, or VCS entry, skip over roots truncation
-            if (!root.empty() && pathString.isSubDirOf(root)) {
+            if (!root.empty() && pathString.isSubDirOf(root, caseSensitivity)) {
               pathString = pathString.substr(root.view().size());
             }
             if (!info.existedBefore) {
@@ -3327,32 +3243,22 @@ void EdenServiceHandler::sync_changesSinceV2(
               added.path() = pathString.asString();
               added.fileType() = static_cast<Dtype>(current.type);
               smallChange.added() = std::move(added);
-              change.smallChange() = std::move(smallChange);
-              numSmallChanges += 1;
             } else if (!info.existedAfter) {
               // Removed
               Removed removed;
               removed.path() = pathString.asString();
               removed.fileType() = static_cast<Dtype>(current.type);
               smallChange.removed() = std::move(removed);
-              change.smallChange() = std::move(smallChange);
-              numSmallChanges += 1;
             } else {
               // Modified
               Modified modified;
               modified.path() = pathString.asString();
               modified.fileType() = static_cast<Dtype>(current.type);
               smallChange.modified() = std::move(modified);
-              change.smallChange() = std::move(smallChange);
-              numSmallChanges += 1;
             }
           }
 
-          // Include a change if either path passes the filters or is a dir, and
-          // the dir rename is in the roots
-          if (includePath1 || includePath2) {
-            result.changes()->push_back(std::move(change));
-          } else {
+          if (!includePath1 && !includePath2) {
             numFilteredResults += 1;
           }
           // Return value ignored here
@@ -3364,6 +3270,9 @@ void EdenServiceHandler::sync_changesSinceV2(
             toSequence = current.sequenceID;
           }
 
+          if (!countChange(numCommitTransition)) {
+            return true;
+          }
           CommitTransition commitTransition;
           commitTransition.from() = rootIdCodec.renderRootId(current.fromRoot);
           commitTransition.to() = rootIdCodec.renderRootId(currentRoot);
@@ -3376,13 +3285,11 @@ void EdenServiceHandler::sync_changesSinceV2(
           change.largeChange() = std::move(largeChange);
 
           result.changes()->push_back(std::move(change));
-          numCommitTransition += 1;
           // Return value ignored here
           return true;
         });
 
-    if (isTruncated || lostDirectoryRename ||
-        result.changes()->size() > maxNumberOfChanges) {
+    if (isTruncated || lostDirectoryRename || numChanges > maxNumberOfChanges) {
       LostChanges lostChanges;
       if (isTruncated) {
         lostChanges.reason() = LostChangesReason::JOURNAL_TRUNCATED;
@@ -3668,7 +3575,7 @@ EdenServiceHandler::getEntryInformationImpl(
   co_return out;
 }
 
-folly::coro::Task<std::unique_ptr<std::vector<EntryInformationOrError>>>
+folly::coro::movable_task<std::unique_ptr<std::vector<EntryInformationOrError>>>
 EdenServiceHandler::co_getEntryInformation(
     std::unique_ptr<std::string> mountPoint,
     std::unique_ptr<std::vector<std::string>> paths,
@@ -3677,7 +3584,7 @@ EdenServiceHandler::co_getEntryInformation(
       std::move(mountPoint), std::move(paths), std::move(sync));
 }
 
-folly::coro::Task<std::unique_ptr<std::vector<FileInformationOrError>>>
+folly::coro::movable_task<std::unique_ptr<std::vector<FileInformationOrError>>>
 EdenServiceHandler::co_getFileInformation(
     std::unique_ptr<std::string> mountPoint,
     std::unique_ptr<std::vector<std::string>> paths,
@@ -3999,7 +3906,7 @@ folly::coro::now_task<DirListAttributeDataOrError> co_getAllEntryAttributes(
 
 } // namespace
 
-folly::coro::Task<std::unique_ptr<ReaddirResult>>
+folly::coro::movable_task<std::unique_ptr<ReaddirResult>>
 EdenServiceHandler::co_readdir(std::unique_ptr<ReaddirParams> params) {
   auto mountHandle = lookupMount(params->mountPoint());
   auto paths = *params->directoryPaths();
@@ -4018,7 +3925,7 @@ EdenServiceHandler::co_readdir(std::unique_ptr<ReaddirParams> params) {
 
   co_await co_waitForPendingWrites(mountHandle.getEdenMount(), *params->sync());
 
-  std::vector<folly::coro::Task<DirListAttributeDataOrError>> tasks;
+  std::vector<folly::coro::movable_task<DirListAttributeDataOrError>> tasks;
   tasks.reserve(paths.size());
   for (auto& path : paths) {
     tasks.emplace_back(
@@ -4028,7 +3935,7 @@ EdenServiceHandler::co_readdir(std::unique_ptr<ReaddirParams> params) {
                EdenMountHandle handle,
                std::string p,
                ObjectFetchContextPtr ctx)
-                -> folly::coro::Task<DirListAttributeDataOrError> {
+                -> folly::coro::movable_task<DirListAttributeDataOrError> {
               co_return co_await co_getAllEntryAttributes(
                   reqAttrs, handle.getEdenMount(), std::move(p), ctx);
             },
@@ -4063,7 +3970,7 @@ EdenServiceHandler::co_getEntryAttributes(
     localReqBitmask |= ENTRY_ATTRIBUTE_UNDER_ACL;
   }
 
-  std::vector<folly::coro::Task<EntryAttributes>> tasks;
+  std::vector<folly::coro::movable_task<EntryAttributes>> tasks;
   tasks.reserve(paths.size());
   for (const auto& path : paths) {
     tasks.emplace_back(
@@ -4075,7 +3982,7 @@ EdenServiceHandler::co_getEntryAttributes(
                 AttributesRequestScope reqScope,
                 std::string pathStr,
                 ObjectFetchContextPtr fetchContext)
-                -> folly::coro::Task<EntryAttributes> {
+                -> folly::coro::movable_task<EntryAttributes> {
               co_return co_await self->co_getEntryAttributesForPath(
                   *mountPtr,
                   reqBitmask,
@@ -4167,7 +4074,7 @@ EdenServiceHandler::co_getEntryAttributesForPath(
       fetchContext);
 }
 
-folly::coro::Task<std::unique_ptr<GetAttributesFromFilesResultV2>>
+folly::coro::movable_task<std::unique_ptr<GetAttributesFromFilesResultV2>>
 EdenServiceHandler::co_getAttributesFromFilesV2(
     std::unique_ptr<GetAttributesFromFilesParams> params) {
   co_return co_await getAttributesFromFilesV2Impl(std::move(params));
@@ -4474,7 +4381,7 @@ EdenServiceHandler::semifuture_globFiles(std::unique_ptr<GlobParams> params) {
   // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
   auto task = folly::coro::co_invoke(
       [self = shared_from_this()](std::unique_ptr<GlobParams> p)
-          -> folly::coro::Task<std::unique_ptr<Glob>> {
+          -> folly::coro::movable_task<std::unique_ptr<Glob>> {
         co_return co_await self->co_globFilesImpl(std::move(p));
       },
       std::move(params));
@@ -4813,7 +4720,7 @@ EdenServiceHandler::prefetchFilesV2Impl(
   co_return result;
 }
 
-folly::coro::Task<std::unique_ptr<PrefetchResult>>
+folly::coro::movable_task<std::unique_ptr<PrefetchResult>>
 EdenServiceHandler::co_prefetchFilesV2(std::unique_ptr<PrefetchParams> params) {
   auto isBackground = *params->background();
 
@@ -4833,7 +4740,7 @@ EdenServiceHandler::co_prefetchFilesV2(std::unique_ptr<PrefetchParams> params) {
   // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
   auto task = folly::coro::co_invoke(
       [self = shared_from_this()](std::unique_ptr<PrefetchParams> p)
-          -> folly::coro::Task<std::unique_ptr<PrefetchResult>> {
+          -> folly::coro::movable_task<std::unique_ptr<PrefetchResult>> {
         co_return co_await self->prefetchFilesV2Impl(std::move(p));
       },
       std::move(params));
@@ -4908,7 +4815,7 @@ EdenServiceHandler::semifuture_changeOwnership(
 #endif // !_WIN32
 }
 
-folly::coro::Task<std::unique_ptr<GetScmStatusResult>>
+folly::coro::movable_task<std::unique_ptr<GetScmStatusResult>>
 EdenServiceHandler::co_getScmStatusV2(
     apache::thrift::RequestParams params,
     unique_ptr<GetScmStatusParams> scmParams) {
@@ -4955,7 +4862,7 @@ EdenServiceHandler::co_getScmStatusV2(
                    fetchContext = fetchContext.copy(),
                    listIgnored = *scmParams->listIgnored(),
                    enforceParents = enforceParents]() mutable
-      -> folly::coro::Task<std::unique_ptr<ScmStatus>> {
+      -> folly::coro::movable_task<std::unique_ptr<ScmStatus>> {
     co_return co_await mountHandle.getEdenMount().co_diff(
         mountHandle.getRootInode(),
         rootId,
@@ -4996,12 +4903,13 @@ EdenServiceHandler::co_getScmStatusV2(
   co_return result;
 }
 
-folly::SemiFuture<unique_ptr<ScmStatus>>
-EdenServiceHandler::semifuture_getScmStatusBetweenRevisions(
+folly::coro::Task<unique_ptr<ScmStatus>>
+EdenServiceHandler::co_getScmStatusBetweenRevisions(
+    apache::thrift::RequestParams params,
     unique_ptr<string> mountPoint,
     unique_ptr<string> oldHash,
     unique_ptr<string> newHash) {
-  auto* context = getRequestContext();
+  auto* context = params.getRequestContext();
   auto helper = INSTRUMENT_THRIFT_CALL_WITH_CANCELLATION(
       DBG2,
       true,
@@ -5012,40 +4920,112 @@ EdenServiceHandler::semifuture_getScmStatusBetweenRevisions(
   auto mountHandle = lookupMount(mountPoint);
   auto& fetchContext = helper->getFetchContext();
 
-  // parseRootId assumes that the passed in id will contain information
-  // about the active filter. This legacy code path does not respect filters,
-  // so the last active filter will always be passed in if it exists. For
-  // non-FFS repos, the last filterID will be std::nullopt.
-  std::string resolvedOldId =
-      resolveRootIdWithLastFilter(std::move(*oldHash), mountHandle);
-  std::string resolvedNewId =
-      resolveRootIdWithLastFilter(std::move(*newHash), mountHandle);
+  // Use the last active FilteredFS filter, if any, for both revisions.
+  auto& objectStore = mountHandle.getObjectStore();
+  auto oldRootId = objectStore.parseRootId(
+      resolveRootIdWithLastFilter(std::move(*oldHash), mountHandle));
+  auto newRootId = objectStore.parseRootId(
+      resolveRootIdWithLastFilter(std::move(*newHash), mountHandle));
 
-  auto callback = std::make_unique<ScmStatusDiffCallback>();
+  ScmStatusDiffCallback callback;
   auto requestToken = fetchContext->getCancellationToken();
-  auto diffFuture = diffBetweenRoots(
-      mountHandle.getObjectStore().parseRootId(resolvedOldId),
-      mountHandle.getObjectStore().parseRootId(resolvedNewId),
-      *mountHandle.getEdenMount().getCheckoutConfig(),
-      mountHandle.getObjectStorePtr(),
+  DiffContext diffContext{
+      &callback,
       folly::cancellation_token_merge(
           context->getConnectionContext()->getCancellationToken(),
           requestToken),
       fetchContext,
-      callback.get());
-  return wrapImmediateFuture(
-             std::move(helper),
-             std::move(diffFuture)
-                 .thenValue([callback = std::move(callback),
-                             requestToken = std::move(requestToken)](auto&&) {
-                   // A cancelled diff holds a partial status.
-                   if (requestToken.isCancellationRequested()) {
-                     throw folly::OperationCancelled{};
-                   }
-                   return std::make_unique<ScmStatus>(
-                       callback->extractStatus());
-                 }))
-      .semi();
+      true,
+      mountHandle.getEdenMount().getCheckoutConfig()->getCaseSensitive(),
+      mountHandle.getObjectStorePtr(),
+      nullptr};
+  diffContext.revisionDiffWorkerCount = server_->getThriftWorkerCount();
+  co_await co_diffRoots(&diffContext, oldRootId, newRootId);
+  // A cancelled diff holds a partial status.
+  if (requestToken.isCancellationRequested()) {
+    throw folly::OperationCancelled{};
+  }
+  co_return std::make_unique<ScmStatus>(callback.extractStatus());
+}
+
+namespace {
+std::vector<RelativePath> relpathsFromUserPaths(
+    const std::vector<PathString>& paths) {
+  std::vector<RelativePath> result;
+  result.reserve(paths.size());
+  for (const auto& path : paths) {
+    result.push_back(relpathFromUserPath(path));
+  }
+  return result;
+}
+} // namespace
+
+folly::coro::Task<std::unique_ptr<GetScmStatusResult>>
+EdenServiceHandler::co_getScmStatusBetweenRevisionsV2(
+    apache::thrift::RequestParams params,
+    std::unique_ptr<GetScmStatusBetweenRevisionsV2Params> statusParams) {
+  auto* context = params.getRequestContext();
+  const auto& includedRoots = *statusParams->includedRoots();
+  const auto& includedSuffixes = *statusParams->includedSuffixes();
+  const auto& excludedRoots = *statusParams->excludedRoots();
+  const auto& excludedSuffixes = *statusParams->excludedSuffixes();
+  auto helper = INSTRUMENT_THRIFT_CALL_WITH_CANCELLATION(
+      DBG2,
+      true,
+      context,
+      *statusParams->mountPoint(),
+      folly::to<string>("oldHash=", logHash(*statusParams->oldHash())),
+      folly::to<string>("newHash=", logHash(*statusParams->newHash())),
+      folly::to<string>("includedRoots=", toLogArg(includedRoots)),
+      folly::to<string>("includedSuffixes=", toLogArg(includedSuffixes)),
+      folly::to<string>("excludedRoots=", toLogArg(excludedRoots)),
+      folly::to<string>("excludedSuffixes=", toLogArg(excludedSuffixes)));
+  auto mountHandle = lookupMount(statusParams->mountPoint());
+  auto& fetchContext = helper->getFetchContext();
+
+  // Filters are handled as in getScmStatusBetweenRevisions.
+  auto& objectStore = mountHandle.getObjectStore();
+  auto oldRootId = objectStore.parseRootId(resolveRootIdWithLastFilter(
+      std::move(*statusParams->oldHash()), mountHandle));
+  auto newRootId = objectStore.parseRootId(resolveRootIdWithLastFilter(
+      std::move(*statusParams->newHash()), mountHandle));
+
+  auto caseSensitive =
+      mountHandle.getEdenMount().getCheckoutConfig()->getCaseSensitive();
+  const RootPathMatcher rootMatcher{
+      relpathsFromUserPaths(includedRoots),
+      relpathsFromUserPaths(excludedRoots),
+      caseSensitive};
+
+  ScmStatusDiffCallback callback;
+  // The connection token fires when the client goes away, the request token
+  // when EdenFS cancels the request, for example for a forced restart.
+  auto cancellation = folly::cancellation_token_merge(
+      context->getConnectionContext()->getCancellationToken(),
+      fetchContext->getCancellationToken());
+  DiffContext diffContext{
+      &callback,
+      cancellation,
+      fetchContext,
+      true,
+      caseSensitive,
+      mountHandle.getObjectStorePtr(),
+      nullptr};
+  diffContext.revisionDiffWorkerCount = server_->getDiffWorkerCount();
+  diffContext.includedSuffixes = std::move(*statusParams->includedSuffixes());
+  diffContext.excludedSuffixes = std::move(*statusParams->excludedSuffixes());
+  co_await co_withExecutor(
+      server_->getDiffWorkExecutor(),
+      co_diffRoots(&diffContext, oldRootId, newRootId, rootMatcher.lookup({})));
+  // A cancelled diff holds a partial status.
+  if (cancellation.isCancellationRequested()) {
+    throw folly::OperationCancelled{};
+  }
+
+  auto result = std::make_unique<GetScmStatusResult>();
+  result->status() = callback.extractStatus();
+  result->version() = server_->getVersion();
+  co_return result;
 }
 
 folly::SemiFuture<std::unique_ptr<MatchFileSystemResponse>>
@@ -5114,7 +5094,7 @@ EdenServiceHandler::semifuture_debugGetBlob(
   }
 }
 
-folly::coro::Task<std::unique_ptr<DebugGetScmBlobResponse>>
+folly::coro::movable_task<std::unique_ptr<DebugGetScmBlobResponse>>
 EdenServiceHandler::co_debugGetBlobImpl(
     apache::thrift::Cpp2RequestContext* requestContext,
     std::unique_ptr<DebugGetScmBlobRequest> request) {
@@ -5139,7 +5119,7 @@ EdenServiceHandler::co_debugGetBlobImpl(
   auto id = edenMount->getObjectStore()->parseObjectId(*idStr);
   auto originFlags = DataFetchOriginFlags::raw(*origins);
   auto store = edenMount->getObjectStore();
-  std::vector<folly::coro::Task<ScmBlobWithOrigin>> blobTasks;
+  std::vector<folly::coro::movable_task<ScmBlobWithOrigin>> blobTasks;
 
   // We use co_invoke to have the same collectAll pattern from the
   // Futures-based getBlob. co_invoke is not recommend for 'hot
@@ -5148,7 +5128,7 @@ EdenServiceHandler::co_debugGetBlobImpl(
   if (originFlags.contains(FROMWHERE_MEMORY_CACHE)) {
     blobTasks.push_back(
         folly::coro::co_invoke(
-            [edenMount, id]() -> folly::coro::Task<ScmBlobWithOrigin> {
+            [edenMount, id]() -> folly::coro::movable_task<ScmBlobWithOrigin> {
               co_return transformToBlobFromOrigin(
                   edenMount,
                   id,
@@ -5166,7 +5146,7 @@ EdenServiceHandler::co_debugGetBlobImpl(
     blobTasks.push_back(
         folly::coro::co_invoke(
             [edenMount, id, saplingBackingStore, slOid, &context]()
-                -> folly::coro::Task<ScmBlobWithOrigin> {
+                -> folly::coro::movable_task<ScmBlobWithOrigin> {
               auto blob = saplingBackingStore->getBlobLocal(slOid, context);
               co_return transformToBlobFromOrigin(
                   edenMount,
@@ -5183,7 +5163,7 @@ EdenServiceHandler::co_debugGetBlobImpl(
     blobTasks.push_back(
         folly::coro::co_invoke(
             [edenMount, id, saplingBackingStore, slOid, &context]()
-                -> folly::coro::Task<ScmBlobWithOrigin> {
+                -> folly::coro::movable_task<ScmBlobWithOrigin> {
               auto blob = saplingBackingStore->getBlobRemote(slOid, context);
               co_return transformToBlobFromOrigin(
                   edenMount,
@@ -5196,7 +5176,7 @@ EdenServiceHandler::co_debugGetBlobImpl(
     blobTasks.push_back(
         folly::coro::co_invoke(
             [edenMount, id, store, &context]()
-                -> folly::coro::Task<ScmBlobWithOrigin> {
+                -> folly::coro::movable_task<ScmBlobWithOrigin> {
               try {
                 auto blob = co_await store->co_getBlob(id, context);
                 co_return transformToBlobFromOrigin(
@@ -5221,7 +5201,8 @@ EdenServiceHandler::co_debugGetBlobImpl(
   co_return response;
 }
 
-folly::coro::Task<std::unique_ptr<::facebook::eden::CancelRequestsResponse>>
+folly::coro::movable_task<
+    std::unique_ptr<::facebook::eden::CancelRequestsResponse>>
 EdenServiceHandler::co_cancelRequests(
     apache::thrift::RequestParams params,
     std::unique_ptr<::facebook::eden::CancelRequestsParams> p_params) {
@@ -5413,7 +5394,8 @@ EdenServiceHandler::semifuture_debugGetBlobMetadata(
                 [](std::shared_ptr<SaplingBackingStore> backingStore,
                    SlOid oid,
                    ObjectFetchContextPtr context)
-                    -> folly::coro::Task<SaplingBackingStore::BlobAuxResult> {
+                    -> folly::coro::movable_task<
+                        SaplingBackingStore::BlobAuxResult> {
                   co_return co_await backingStore->co_getBlobMetadataEnqueue(
                       oid, context);
                 },
@@ -6064,7 +6046,7 @@ EdenServiceHandler::semifuture_debugInvalidateNonMaterialized(
   }
 }
 
-folly::coro::Task<std::unique_ptr<GetFileContentResponse>>
+folly::coro::movable_task<std::unique_ptr<GetFileContentResponse>>
 EdenServiceHandler::co_getFileContent(
     apache::thrift::RequestParams params,
     std::unique_ptr<GetFileContentRequest> request) {
@@ -6129,7 +6111,8 @@ EdenServiceHandler::co_getFileContent(
   co_return response;
 }
 
-folly::coro::Task<std::unique_ptr<::facebook::eden::GetActiveRequestsResponse>>
+folly::coro::movable_task<
+    std::unique_ptr<::facebook::eden::GetActiveRequestsResponse>>
 EdenServiceHandler::co_getActiveRequests(apache::thrift::RequestParams params) {
   auto requestContext = params.getRequestContext();
   auto helper =
@@ -6604,6 +6587,9 @@ std::optional<folly::exception_wrapper> getFaultError(
       return std::system_error(errnum, std::generic_category(), msg);
     } else if (type == "quiet") {
       return QuietFault(msg);
+    } else if (type == "credentials") {
+      return sapling::SaplingBackingStoreError(
+          msg, sapling::BackingStoreErrorKind::Credentials, std::nullopt);
     }
     // If we want to support other error types in the future they should
     // be added here.

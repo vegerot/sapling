@@ -12,7 +12,7 @@ license = "GPL-2.0-only"
 exclude = ["BUCK"]
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 blob = { version = "0.1.0", path = "../blob" }
 filewalk = { version = "0.1.0", path = "../filewalk" }
 sapling-configmodel = { version = "0.2.0", path = "../config/model" }
@@ -22,8 +22,8 @@ sapling-storemodel = { version = "0.1.0", path = "../storemodel" }
 sapling-types = { version = "0.1.0", path = "../types" }
 sapling-vfs = { version = "0.1.0", path = "../vfs" }
 slex = { version = "0.1.0", path = "../slex" }
-smallvec = { version = "1.16.5", default-features = false }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+smallvec = { version = "1.16.7", default-features = false }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 sapling-manifest-tree = { version = "0.1.0", path = "../manifest-tree" }

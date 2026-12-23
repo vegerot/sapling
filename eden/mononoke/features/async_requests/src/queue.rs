@@ -96,14 +96,6 @@ const JK_MAX_CONCURRENT: &str = "scm/mononoke:async_requests_max_concurrent";
 /// concurrency limiting. Grouped types share a switch and count across
 /// all members; ungrouped types use their own name.
 fn concurrency_key(request_type: &str) -> (&str, Vec<&str>) {
-    // NOTE (C1): `mark_type_enabled` is deliberately NOT a member of this group.
-    // It is the campaign's per-repo completion signal (a trivial DB write that
-    // runs only once all of a repo's backfill leaves succeed). Grouping it here
-    // would make it compete for the same `derive_backfill` concurrency slots as
-    // the derivation leaves it depends on, throttling completion against the
-    // very work it waits for -- stalling the scheduler's pacing and termination
-    // detection. It must stay ungrouped (its own name as switch). See design
-    // sections 5.4 and 6 (C1).
     const DERIVE_BACKFILL: &[&str] = &[
         DeriveBoundaries::NAME,
         DeriveSlice::NAME,
@@ -536,6 +528,24 @@ impl AsyncMethodRequestQueue {
         req_id: &RequestId,
     ) -> Result<bool, Error> {
         self.table.mark_failed_with_cascade(ctx, &req_id.0).await
+    }
+
+    /// The repo that the request behind `token` was enqueued for, or `None`
+    /// if it was enqueued without one.
+    pub async fn request_repo_id<T: Token>(
+        &self,
+        ctx: &CoreContext,
+        token: &T,
+    ) -> Result<Option<RepositoryId>, PollError> {
+        let row_id = token.to_db_id().map_err(PollError::Fatal)?;
+        let req_id = RequestId(row_id, RequestType(T::R::NAME.to_owned()));
+        let entry = self
+            .table
+            .get_request_entry(ctx, &req_id)
+            .await
+            .map_err(PollError::Poll)?
+            .ok_or_else(|| PollError::Poll(anyhow!("unknown request polled: {req_id:?}")))?;
+        Ok(entry.repo_id)
     }
 
     pub async fn poll<T: Token>(
@@ -1022,6 +1032,8 @@ mod tests {
     use source_control::RepoSpecifier;
 
     use super::*;
+    use crate::tokens::MegarepoRemergeSourceToken;
+    use crate::tokens::MegarepoSyncChangesetToken;
     use crate::types::AsynchronousRequestResult;
     use crate::types::MegarepoAddBranchingSyncTarget;
     use crate::types::MegarepoAddSyncTarget;
@@ -1272,6 +1284,51 @@ mod tests {
             .expect("Request is missing in the DB");
         assert_eq!(entry.status, RequestStatus::Failed);
         assert_ne!(entry.failed_at, None);
+
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn test_request_repo_id(fb: FacebookInit) -> Result<(), Error> {
+        let ctx = CoreContext::test_mock(fb);
+        let q = AsyncMethodRequestQueue::new_test_in_memory()?;
+        let repo_id = RepositoryId::new(7);
+        let params = ThriftMegarepoRemergeSourceParams {
+            target: ThriftMegarepoTarget {
+                bookmark: "oculus".to_string(),
+                repo_id: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let token = q.enqueue(&ctx, Some(&repo_id), params.clone()).await?;
+        assert_eq!(
+            q.request_repo_id(&ctx, &token).await.map_err(Error::from)?,
+            Some(repo_id),
+            "a request should report the repo it was enqueued for"
+        );
+
+        let token_without_repo = q.enqueue(&ctx, None, params).await?;
+        assert_eq!(
+            q.request_repo_id(&ctx, &token_without_repo)
+                .await
+                .map_err(Error::from)?,
+            None,
+            "a request enqueued without a repo should report none"
+        );
+
+        let other_type = MegarepoSyncChangesetToken::from_db_id(token.to_db_id()?)?;
+        assert!(
+            q.request_repo_id(&ctx, &other_type).await.is_err(),
+            "a token of another request type should not find the request"
+        );
+
+        let unknown = MegarepoRemergeSourceToken::from_db_id(RowId(1000))?;
+        assert!(
+            q.request_repo_id(&ctx, &unknown).await.is_err(),
+            "a token for no request should not find one"
+        );
 
         Ok(())
     }

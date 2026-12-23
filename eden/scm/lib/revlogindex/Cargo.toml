@@ -15,8 +15,8 @@ name = "revlogindex"
 
 [dependencies]
 async-trait = "0.1.92"
-bit-vec = "0.10.1"
-byteorder = "1.5"
+bit-vec = "0.10.2"
+byteorder = "1.5.1"
 parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde"] }
 sapling-dag = { version = "0.2.0", path = "../dag" }
 sapling-indexedlog = { version = "0.2.0", path = "../indexedlog" }
@@ -28,5 +28,5 @@ sapling-util = { version = "0.2.0", path = "../util" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 tempfile = "3.27.0"

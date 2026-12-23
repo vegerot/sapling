@@ -11,7 +11,7 @@ license = "GPL-2.0-only"
 exclude = ["BUCK"]
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 blob = { version = "0.1.0", path = "../../../blob" }
 cmdutil = { version = "0.1.0", path = "../../cmdutil" }
 filewalk = { version = "0.1.0", path = "../../../filewalk" }
@@ -25,4 +25,4 @@ sapling-repo = { version = "0.1.0", path = "../../../repo" }
 sapling-storemodel = { version = "0.1.0", path = "../../../storemodel" }
 sapling-types = { version = "0.1.0", path = "../../../types" }
 sapling-vfs = { version = "0.1.0", path = "../../../vfs" }
-tar = "0.4.46"
+tar = "0.4.47"

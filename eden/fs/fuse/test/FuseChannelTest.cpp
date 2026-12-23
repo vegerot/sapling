@@ -13,8 +13,9 @@
 #include <folly/ScopeGuard.h>
 #include <folly/Synchronized.h>
 #include <folly/executors/GlobalExecutor.h>
+#include <folly/executors/ManualExecutor.h>
 #include <folly/logging/xlog.h>
-#include <folly/test/TestUtils.h>
+#include <folly/testing/TestUtils.h>
 #include <gtest/gtest.h>
 #if EDEN_HAVE_FUSE_IO_URING
 #include <fcntl.h>
@@ -26,6 +27,7 @@
 #endif
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -57,6 +59,9 @@ folly::Logger straceLogger{"eden.strace"};
 // to pass even when the system is under fairly heavy CPU load.
 constexpr auto kTimeout = 1s;
 constexpr size_t kTraceBusCapacity = 25000;
+// The inode whose reply ForgetRecordingDispatcher claims, with
+// claimLookupReplies.
+constexpr uint64_t kClaimedInode = 9;
 
 fuse_entry_out genRandomLookupResponse(uint64_t nodeid) {
   fuse_entry_out response{};
@@ -97,6 +102,21 @@ class ForgetRecordingDispatcher : public TestDispatcher {
   std::vector<Forget> getForgets() const {
     return *forgets_.rlock();
   }
+
+  ImmediateFuture<fuse_entry_out> lookup(
+      uint64_t requestID,
+      InodeNumber parent,
+      PathComponentPiece name,
+      const ObjectFetchContextPtr& context) override {
+    if (claimLookupReplies) {
+      EXPECT_TRUE(context->claimFsReply(kClaimedInode));
+    }
+    return TestDispatcher::lookup(requestID, parent, name, context);
+  }
+
+  // Claims each lookup's reply as it arrives, before its timeout can fire, as
+  // FuseDispatcherImpl does right before it replies with an inode.
+  bool claimLookupReplies{false};
 
  private:
   folly::Synchronized<std::vector<Forget>> forgets_;
@@ -165,7 +185,7 @@ class IoUringReader {
 };
 #endif
 
-class FuseChannelTest : public ::testing::Test {
+class FuseChannelTest : public ::testing::TestWithParam<bool> {
  protected:
   std::unique_ptr<FuseChannel, FsChannelDeleter> createChannel(
       size_t numThreads = 2,
@@ -182,7 +202,7 @@ class FuseChannelTest : public ::testing::Test {
         nullptr,
         fuse_.start(),
         mountPath_,
-        folly::getUnsafeMutableGlobalCPUExecutor(),
+        executor_,
         numThreads,
         std::move(testDispatcher),
         &straceLogger,
@@ -190,11 +210,11 @@ class FuseChannelTest : public ::testing::Test {
         /*edenFsEventsLogger=*/nullptr,
         /*errorLogger=*/
         errorLoggerOverride_ ? *errorLoggerOverride_ : noopErrorLogger_,
-        std::chrono::seconds(60),
+        requestTimeout_,
         /*notifications=*/nullptr,
         /*requireUtf8Path=*/true,
         /*maximumBackgroundRequests=*/12,
-        /*maximumInFlightRequests=*/1000,
+        maximumInFlightRequests_,
         /*highFuseRequestsLogInterval=*/std::chrono::minutes{10},
         /*longRunningFSRequestThreshold=*/std::chrono::minutes{5},
         /*useWriteBackCache=*/false,
@@ -208,7 +228,9 @@ class FuseChannelTest : public ::testing::Test {
         /*ioUringDisableIoWait=*/true,
         /*ioUringSkipSelfWakeup=*/false,
         ioUringPreCreateQueues,
-        numInvalidationThreads);
+        numInvalidationThreads,
+        /*busyPoll=*/std::chrono::nanoseconds{0},
+        /*atomicRequestCount=*/GetParam());
   }
 
   FuseChannel::StopFuture performInit(
@@ -217,7 +239,8 @@ class FuseChannelTest : public ::testing::Test {
       uint32_t minorVersion = FUSE_KERNEL_MINOR_VERSION,
       uint32_t maxReadahead = 0,
       uint32_t flags = 0,
-      uint32_t flags2 = 0) {
+      uint32_t flags2 = 0,
+      fuse_init_out* negotiated = nullptr) {
     auto initFuture = channel->initialize();
     EXPECT_FALSE(initFuture.isReady());
 
@@ -241,6 +264,9 @@ class FuseChannelTest : public ::testing::Test {
     EXPECT_EQ(
         sizeof(fuse_out_header) + sizeof(fuse_init_out), response.header.len);
     EXPECT_EQ(sizeof(fuse_init_out), response.body.size());
+    if (negotiated && response.body.size() == sizeof(*negotiated)) {
+      std::memcpy(negotiated, response.body.data(), sizeof(*negotiated));
+    }
 
     // The init future should be ready very shortly after we receive the INIT
     // response.  The FuseChannel initialization thread makes the future ready
@@ -296,18 +322,22 @@ class FuseChannelTest : public ::testing::Test {
       std::make_shared<ReloadableConfig>(edenConfig_);
   ErrorLogger capturingErrorLogger_{reloadableConfig_, &xplatLogger_};
   ErrorLogger* errorLoggerOverride_ = nullptr;
+  std::shared_ptr<folly::Executor> executor_ =
+      folly::getUnsafeMutableGlobalCPUExecutor();
+  folly::Duration requestTimeout_{std::chrono::seconds(60)};
+  size_t maximumInFlightRequests_{1000};
   ForgetRecordingDispatcher* dispatcher_{};
   AbsolutePath mountPath_{canonicalPath("/fake/mount/path")};
 };
 
 } // namespace
 
-TEST_F(FuseChannelTest, testDestroyNeverInitialized) {
+TEST_P(FuseChannelTest, testDestroyNeverInitialized) {
   // Create a FuseChannel and then destroy it without ever calling initialize()
   auto channel = createChannel();
 }
 
-TEST_F(FuseChannelTest, testInitDestroy) {
+TEST_P(FuseChannelTest, testInitDestroy) {
   // Initialize the FuseChannel then immediately invoke its destructor
   // without explicitly requesting it to stop or receiving a close on the fUSE
   // device.
@@ -315,7 +345,7 @@ TEST_F(FuseChannelTest, testInitDestroy) {
   performInit(channel.get());
 }
 
-TEST_F(FuseChannelTest, requestMetricsDuringWorkerInitialization) {
+TEST_P(FuseChannelTest, requestMetricsDuringWorkerInitialization) {
   constexpr size_t kWorkerCount = 32;
   auto channel = createChannel(kWorkerCount);
 
@@ -364,7 +394,7 @@ TEST_F(FuseChannelTest, requestMetricsDuringWorkerInitialization) {
   EXPECT_EQ(requestId, fuse_.recvResponse().header.unique);
 }
 
-TEST_F(FuseChannelTest, testDestroyWithPendingInit) {
+TEST_P(FuseChannelTest, testDestroyWithPendingInit) {
   // Create a FuseChannel, call initialize(), and then destroy the FuseChannel
   // without ever having seen the INIT request from the kernel.
   auto channel = createChannel();
@@ -372,7 +402,7 @@ TEST_F(FuseChannelTest, testDestroyWithPendingInit) {
   EXPECT_FALSE(initFuture.isReady());
 }
 
-TEST_F(FuseChannelTest, testInitDestroyRace) {
+TEST_P(FuseChannelTest, testInitDestroyRace) {
   // Send an INIT request and immediately destroy the FuseChannelTest
   // without waiting for initialization to complete.
   auto channel = createChannel();
@@ -386,7 +416,7 @@ TEST_F(FuseChannelTest, testInitDestroyRace) {
   initFuture.wait(kTimeout);
 }
 
-TEST_F(FuseChannelTest, testInitUnmount) {
+TEST_P(FuseChannelTest, testInitUnmount) {
   auto channel = createChannel();
   auto completeFuture = performInit(channel.get());
 
@@ -401,7 +431,7 @@ TEST_F(FuseChannelTest, testInitUnmount) {
   EXPECT_FALSE(fuseStopData->fuseDevice);
 }
 
-TEST_F(FuseChannelTest, testTakeoverStop) {
+TEST_P(FuseChannelTest, testTakeoverStop) {
   const uint32_t minorVersion = Random::rand32();
   const uint32_t maxReadahead = Random::rand32();
   constexpr uint32_t flags = FUSE_ASYNC_READ;
@@ -423,7 +453,7 @@ TEST_F(FuseChannelTest, testTakeoverStop) {
   EXPECT_EQ(flags, fuseStopData->fuseSettings.flags);
 }
 
-TEST_F(FuseChannelTest, unmountAfterTakeoverStop) {
+TEST_P(FuseChannelTest, unmountAfterTakeoverStop) {
   auto channel = createChannel();
   auto completeFuture = performInit(channel.get());
 
@@ -445,7 +475,88 @@ TEST_F(FuseChannelTest, unmountAfterTakeoverStop) {
   EXPECT_TRUE(fuseStopData->isUnmounted());
 }
 
-TEST_F(FuseChannelTest, stopTimeIsWhenTheUnmountArrived) {
+TEST_P(FuseChannelTest, takeoverWaitsForReplyClaimedBeforeTimeout) {
+  // Deferred request work runs only when the test drives this executor.
+  auto executor = std::make_shared<folly::ManualExecutor>();
+  executor_ = executor;
+  requestTimeout_ = 10ms;
+  maximumInFlightRequests_ = 1;
+  auto channel = createChannel();
+  dispatcher_->claimLookupReplies = true;
+  auto completeFuture = performInit(channel.get());
+  auto lookupId = fuse_.sendLookup(FUSE_ROOT_ID, "claimed");
+  auto lookup = dispatcher_->waitForLookup(lookupId, kTimeout);
+  channel->takeoverStop();
+
+  // Only the timeout can queue work while the lookup is blocked. It must
+  // neither release the permit nor hand off the device to the new session.
+  EXPECT_FALSE(channel->tryAcquireFsRequestPermit());
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (!executor->drain()) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+    std::this_thread::yield();
+  }
+  EXPECT_TRUE(channel->hasPendingRequests());
+  EXPECT_FALSE(channel->tryAcquireFsRequestPermit());
+  EXPECT_FALSE(completeFuture.isReady());
+
+  lookup.promise.setValue(genRandomLookupResponse(kClaimedInode));
+  executor->drain();
+  auto response = fuse_.recvResponse();
+  EXPECT_EQ(lookupId, response.header.unique);
+  EXPECT_EQ(0, response.header.error);
+  auto stopData = std::move(completeFuture).get(kTimeout);
+  EXPECT_TRUE(channel->tryAcquireFsRequestPermit());
+  EXPECT_EQ(
+      FuseChannel::StopReason::TAKEOVER,
+      dynamic_cast<FuseChannel::StopData&>(*stopData).reason);
+}
+
+TEST_P(FuseChannelTest, timeoutReleasesPermitWhileHandlerIsStuck) {
+  maximumInFlightRequests_ = 1;
+  requestTimeout_ = 10ms;
+  auto channel = createChannel();
+  auto complete = performInit(channel.get());
+  auto id = fuse_.sendLookup(FUSE_ROOT_ID, "slow");
+  auto lookup = dispatcher_->waitForLookup(id, kTimeout);
+  auto response = fuse_.recvResponse();
+  EXPECT_EQ(id, response.header.unique);
+  EXPECT_EQ(-ETIMEDOUT, response.header.error);
+
+  // Dispatching the next lookup must not depend on releasing the first one.
+  auto nextId = fuse_.sendLookup(FUSE_ROOT_ID, "next");
+  auto next = dispatcher_->waitForLookup(nextId, kTimeout);
+  next.promise.setValue(genRandomLookupResponse(10));
+  EXPECT_EQ(nextId, fuse_.recvResponse().header.unique);
+  lookup.promise.setValue(genRandomLookupResponse(9));
+}
+
+TEST_P(FuseChannelTest, handlerThatFailsAfterClaimingRepliesEio) {
+  edenConfig_->enableErrorLogging.setValue(true, ConfigSourceType::UserConfig);
+  errorLoggerOverride_ = &capturingErrorLogger_;
+  auto channel = createChannel();
+  dispatcher_->claimLookupReplies = true;
+  auto completeFuture = performInit(channel.get());
+  auto lookupId = fuse_.sendLookup(FUSE_ROOT_ID, "claimed");
+  auto lookup = dispatcher_->waitForLookup(lookupId, kTimeout);
+
+  // The handler claimed the reply, and took a reference for it, but fails
+  // before trying to send it.
+  lookup.promise.setException(std::runtime_error("failed after claiming"));
+  auto response = fuse_.recvResponse();
+  EXPECT_EQ(lookupId, response.header.unique);
+  EXPECT_EQ(-EIO, response.header.error);
+  const std::vector<ForgetRecordingDispatcher::Forget> forgets{
+      {kClaimedInode, 1}};
+  EXPECT_EQ(forgets, dispatcher_->getForgets());
+  ASSERT_EQ(1u, xplatLogger_.events().size());
+  const auto& fields = xplatLogger_.events().front().event.getStringMap();
+  EXPECT_NE(
+      std::string::npos,
+      fields.at("error_message").find("failed after claiming"));
+}
+
+TEST_P(FuseChannelTest, stopTimeIsWhenTheUnmountArrived) {
   auto channel = createChannel();
   auto completeFuture = performInit(channel.get());
   auto lookupId = fuse_.sendLookup(FUSE_ROOT_ID, "pending");
@@ -466,7 +577,7 @@ TEST_F(FuseChannelTest, stopTimeIsWhenTheUnmountArrived) {
   EXPECT_TRUE(stopData->getStopReason().unexpected);
 }
 
-TEST_F(FuseChannelTest, testTakeoverBufferSizeFollowsNegotiatedMaxWrite) {
+TEST_P(FuseChannelTest, testTakeoverBufferSizeFollowsNegotiatedMaxWrite) {
   // fuse:max-pages is 0, so a fresh mount would get the minimum buffer, but
   // the inherited connection lets the kernel send 1 MB writes.
   auto channel = createChannel(/*numThreads=*/2, /*fuseMaxPages=*/0);
@@ -495,7 +606,7 @@ std::string getRunningKernelReleaseForTest() {
   return uts.release;
 }
 
-TEST_F(FuseChannelTest, testInitNegotiatesIoUringOnlyOnAllowedKernel) {
+TEST_P(FuseChannelTest, testInitNegotiatesIoUringOnlyOnAllowedKernel) {
   auto channel = createChannel(
       /*numThreads=*/2,
       /*fuseMaxPages=*/0,
@@ -507,25 +618,25 @@ TEST_F(FuseChannelTest, testInitNegotiatesIoUringOnlyOnAllowedKernel) {
         << "FUSE io_uring transport is not available in this test environment";
   }
 
+  fuse_init_out negotiated{};
   auto completeFuture = performInit(
       channel.get(),
       FUSE_KERNEL_VERSION,
       FUSE_KERNEL_MINOR_VERSION,
       0,
       FUSE_INIT_EXT,
-      static_cast<uint32_t>(FUSE_OVER_IO_URING >> 32));
+      static_cast<uint32_t>(FUSE_OVER_IO_URING >> 32),
+      &negotiated);
+  EXPECT_TRUE(negotiated.flags & FUSE_INIT_EXT);
+  EXPECT_TRUE(
+      negotiated.flags2 & static_cast<uint32_t>(FUSE_OVER_IO_URING >> 32));
 
   channel->takeoverStop();
   auto stopData = std::move(completeFuture).get(kTimeout);
-  auto* fuseStopData = dynamic_cast<FuseChannel::StopData*>(stopData.get());
-  ASSERT_NE(nullptr, fuseStopData);
-  EXPECT_TRUE(fuseStopData->fuseSettings.flags & FUSE_INIT_EXT);
-  EXPECT_TRUE(
-      fuseStopData->fuseSettings.flags2 &
-      static_cast<uint32_t>(FUSE_OVER_IO_URING >> 32));
+  ASSERT_NE(nullptr, dynamic_cast<FuseChannel::StopData*>(stopData.get()));
 }
 
-TEST_F(FuseChannelTest, transportNameDuringInitialization) {
+TEST_P(FuseChannelTest, transportNameDuringInitialization) {
   auto channel = createChannel(
       /*numThreads=*/2,
       /*fuseMaxPages=*/0,
@@ -575,7 +686,7 @@ TEST_F(FuseChannelTest, transportNameDuringInitialization) {
   ASSERT_TRUE(waitForName(kIoUringFuseTransportName));
 }
 
-TEST_F(FuseChannelTest, testInitDoesNotNegotiateIoUringOnDisallowedKernel) {
+TEST_P(FuseChannelTest, testInitDoesNotNegotiateIoUringOnDisallowedKernel) {
   auto channel = createChannel(
       /*numThreads=*/2,
       /*fuseMaxPages=*/0,
@@ -631,7 +742,7 @@ class MemlockSoftLimitGuard {
 // looks available, but the full set of queues does not. Eden must notice
 // before it answers FUSE_INIT and mount over /dev/fuse instead -- once the
 // reply advertises io_uring there is no way back.
-TEST_F(FuseChannelTest, testInitFallsBackToDevFuseWhenQueuesDoNotFit) {
+TEST_P(FuseChannelTest, testInitFallsBackToDevFuseWhenQueuesDoNotFit) {
   auto channel = createChannel(
       /*numThreads=*/2,
       /*fuseMaxPages=*/0,
@@ -680,7 +791,7 @@ TEST_F(FuseChannelTest, testInitFallsBackToDevFuseWhenQueuesDoNotFit) {
 
 // The other half: when the queues do fit, pre-creating them must not change
 // what gets negotiated.
-TEST_F(FuseChannelTest, testInitNegotiatesIoUringWhenQueuesArePreCreated) {
+TEST_P(FuseChannelTest, testInitNegotiatesIoUringWhenQueuesArePreCreated) {
   auto channel = createChannel(
       /*numThreads=*/2,
       /*fuseMaxPages=*/0,
@@ -724,7 +835,7 @@ TEST_F(FuseChannelTest, testInitNegotiatesIoUringWhenQueuesArePreCreated) {
       static_cast<uint32_t>(FUSE_OVER_IO_URING >> 32));
 }
 
-TEST_F(FuseChannelTest, testTakeoverKeepsDevFuseWithoutNegotiatedIoUring) {
+TEST_P(FuseChannelTest, testTakeoverKeepsDevFuseWithoutNegotiatedIoUring) {
   auto channel = createChannel(/*numThreads=*/2, /*fuseMaxPages=*/0, true);
   fuse_init_out connInfo = {};
   connInfo.major = FUSE_KERNEL_VERSION;
@@ -742,7 +853,7 @@ TEST_F(FuseChannelTest, testTakeoverKeepsDevFuseWithoutNegotiatedIoUring) {
   EXPECT_EQ(FuseChannel::StopReason::TAKEOVER, fuseStopData->reason);
 }
 
-TEST_F(FuseChannelTest, testTakeoverRestoresNegotiatedIoUringTransport) {
+TEST_P(FuseChannelTest, testTakeoverRestoresNegotiatedIoUringTransport) {
   auto channel = createChannel(/*numThreads=*/2, /*fuseMaxPages=*/0, false);
   fuse_init_out connInfo = {};
   connInfo.major = FUSE_KERNEL_VERSION;
@@ -763,7 +874,7 @@ TEST_F(FuseChannelTest, testTakeoverRestoresNegotiatedIoUringTransport) {
 }
 #endif
 
-TEST_F(FuseChannelTest, testInitUnmountRace) {
+TEST_P(FuseChannelTest, testInitUnmountRace) {
   auto channel = createChannel();
   auto completeFuture = performInit(channel.get());
 
@@ -787,7 +898,7 @@ TEST_F(FuseChannelTest, testInitUnmountRace) {
 }
 
 #if EDEN_HAVE_FUSE_IO_URING
-TEST_F(FuseChannelTest, ioUringSubmitAndWaitErrorPolicy) {
+TEST_P(FuseChannelTest, ioUringSubmitAndWaitErrorPolicy) {
   EXPECT_TRUE(IoUringFuseTransport::isTransientSubmitAndWaitError(-EINTR));
   EXPECT_TRUE(IoUringFuseTransport::isTransientSubmitAndWaitError(-EAGAIN));
   EXPECT_FALSE(IoUringFuseTransport::isTransientSubmitAndWaitError(-EIO));
@@ -807,7 +918,7 @@ TEST_F(FuseChannelTest, ioUringSubmitAndWaitErrorPolicy) {
       IoUringFuseTransport::shouldIgnoreSubmitAndWaitError(-EINTR, false));
 }
 
-TEST_F(FuseChannelTest, ioUringCqeErrorPolicy) {
+TEST_P(FuseChannelTest, ioUringCqeErrorPolicy) {
   EXPECT_TRUE(IoUringFuseTransport::shouldIgnoreCqeError(-EINTR));
   EXPECT_TRUE(IoUringFuseTransport::shouldIgnoreCqeError(-EOPNOTSUPP));
   EXPECT_TRUE(IoUringFuseTransport::shouldIgnoreCqeError(-EAGAIN));
@@ -831,7 +942,7 @@ TEST_F(FuseChannelTest, ioUringCqeErrorPolicy) {
 
 // Any valid registrable fd works for these tests; the ring never issues real
 // FUSE commands, so /dev/null stands in for the /dev/fuse device.
-TEST_F(FuseChannelTest, ioUringDisableIoWaitAppliesNoIoWait) {
+TEST_P(FuseChannelTest, ioUringDisableIoWaitAppliesNoIoWait) {
   folly::File devNull{"/dev/null", O_RDWR};
   constexpr uint32_t kQueueDepth = 4;
   if (IoUringFuseTransport::getMaybeSetupError(kQueueDepth, devNull.fd())) {
@@ -848,7 +959,7 @@ TEST_F(FuseChannelTest, ioUringDisableIoWaitAppliesNoIoWait) {
   EXPECT_TRUE(queue.ring.int_flags & IORING_ENTER_NO_IOWAIT);
 }
 
-TEST_F(FuseChannelTest, ioUringDefaultDoesNotDisableIoWait) {
+TEST_P(FuseChannelTest, ioUringDefaultDoesNotDisableIoWait) {
   folly::File devNull{"/dev/null", O_RDWR};
   constexpr uint32_t kQueueDepth = 4;
   if (IoUringFuseTransport::getMaybeSetupError(kQueueDepth, devNull.fd())) {
@@ -862,7 +973,7 @@ TEST_F(FuseChannelTest, ioUringDefaultDoesNotDisableIoWait) {
   EXPECT_FALSE(queue.ring.int_flags & IORING_ENTER_NO_IOWAIT);
 }
 
-TEST_F(FuseChannelTest, ioUringRequestStopWakeupBeforeRingPoolPublished) {
+TEST_P(FuseChannelTest, ioUringRequestStopWakeupBeforeRingPoolPublished) {
   constexpr uint32_t kQueueDepth = 4;
   IoUringFuseTransport transport{kQueueDepth};
   // requestStopWakeup() can run on the shutdown thread before any worker
@@ -872,7 +983,7 @@ TEST_F(FuseChannelTest, ioUringRequestStopWakeupBeforeRingPoolPublished) {
   EXPECT_NO_THROW(transport.requestStopWakeup());
 }
 
-TEST_F(FuseChannelTest, ioUringStopWakeupBeforeEventFdPublished) {
+TEST_P(FuseChannelTest, ioUringStopWakeupBeforeEventFdPublished) {
   folly::File devNull{"/dev/null", O_RDWR};
   constexpr uint32_t kQueueDepth = 4;
   if (IoUringFuseTransport::getMaybeSetupError(kQueueDepth, devNull.fd())) {
@@ -899,7 +1010,7 @@ TEST_F(FuseChannelTest, ioUringStopWakeupBeforeEventFdPublished) {
 }
 #endif
 
-TEST_F(FuseChannelTest, testInitErrorClose) {
+TEST_P(FuseChannelTest, testInitErrorClose) {
   // Close the FUSE device while the FuseChannel is waiting on the INIT request
   auto channel = createChannel();
   auto initFuture = channel->initialize();
@@ -912,7 +1023,7 @@ TEST_F(FuseChannelTest, testInitErrorClose) {
       "received the INIT packet");
 }
 
-TEST_F(FuseChannelTest, testInitErrorWrongPacket) {
+TEST_P(FuseChannelTest, testInitErrorWrongPacket) {
   // Send a packet other than FUSE_INIT while the FuseChannel is waiting on the
   // INIT request
   auto channel = createChannel();
@@ -929,7 +1040,7 @@ TEST_F(FuseChannelTest, testInitErrorWrongPacket) {
       "but got FUSE_LOOKUP");
 }
 
-TEST_F(FuseChannelTest, testInitErrorOldVersion) {
+TEST_P(FuseChannelTest, testInitErrorOldVersion) {
   auto channel = createChannel();
   auto initFuture = channel->initialize();
 
@@ -948,7 +1059,7 @@ TEST_F(FuseChannelTest, testInitErrorOldVersion) {
       "\"/fake/mount/path\"");
 }
 
-TEST_F(FuseChannelTest, testInitErrorShortPacket) {
+TEST_P(FuseChannelTest, testInitErrorShortPacket) {
   auto channel = createChannel();
   auto initFuture = channel->initialize();
 
@@ -969,7 +1080,7 @@ TEST_F(FuseChannelTest, testInitErrorShortPacket) {
       "validate the size in our error message check");
 }
 
-TEST_F(FuseChannelTest, testDestroyWithPendingRequests) {
+TEST_P(FuseChannelTest, testDestroyWithPendingRequests) {
   auto channel = createChannel();
   auto completeFuture = performInit(channel.get());
 
@@ -1029,7 +1140,7 @@ TEST_F(FuseChannelTest, testDestroyWithPendingRequests) {
   std::move(completeFuture).get(kTimeout);
 }
 
-TEST_F(FuseChannelTest, unexpectedErrnoIsLogged) {
+TEST_P(FuseChannelTest, unexpectedErrnoIsLogged) {
   // EIO is a genuine failure, so it should be logged to edenfs_errors.
   edenConfig_->enableErrorLogging.setValue(true, ConfigSourceType::UserConfig);
   errorLoggerOverride_ = &capturingErrorLogger_;
@@ -1047,7 +1158,7 @@ TEST_F(FuseChannelTest, unexpectedErrnoIsLogged) {
   EXPECT_EQ(1, xplatLogger_.events().size());
 }
 
-TEST_F(FuseChannelTest, expectedErrnoIsNotLogged) {
+TEST_P(FuseChannelTest, expectedErrnoIsNotLogged) {
   // ENOENT is a normal, expected FUSE response, so it should NOT be logged.
   edenConfig_->enableErrorLogging.setValue(true, ConfigSourceType::UserConfig);
   errorLoggerOverride_ = &capturingErrorLogger_;
@@ -1065,7 +1176,7 @@ TEST_F(FuseChannelTest, expectedErrnoIsNotLogged) {
   EXPECT_TRUE(xplatLogger_.events().empty());
 }
 
-TEST_F(FuseChannelTest, devFuseForgetHasNoReply) {
+TEST_P(FuseChannelTest, devFuseForgetHasNoReply) {
   auto channel = createChannel(/*numThreads=*/1);
   auto completeFuture = performInit(channel.get());
 
@@ -1075,7 +1186,7 @@ TEST_F(FuseChannelTest, devFuseForgetHasNoReply) {
   std::move(completeFuture).get(kTimeout);
 }
 
-TEST_F(FuseChannelTest, devFuseBatchForgetHasNoReply) {
+TEST_P(FuseChannelTest, devFuseBatchForgetHasNoReply) {
   auto channel = createChannel(/*numThreads=*/1);
   auto completeFuture = performInit(channel.get());
 
@@ -1086,14 +1197,14 @@ TEST_F(FuseChannelTest, devFuseBatchForgetHasNoReply) {
 }
 
 #if EDEN_HAVE_FUSE_IO_URING
-TEST_F(FuseChannelTest, ioUringWorkerCountIncludesDevFuseReader) {
+TEST_P(FuseChannelTest, ioUringWorkerCountIncludesDevFuseReader) {
   IoUringFuseTransport transport{8};
   const auto cpuCount = get_nprocs_conf();
   const size_t queueCount = cpuCount > 0 ? static_cast<size_t>(cpuCount) : 2;
   EXPECT_EQ(queueCount + 1, transport.getWorkerThreadCount(2));
 }
 
-TEST_F(FuseChannelTest, ioUringDevFuseForgetHasNoReply) {
+TEST_P(FuseChannelTest, ioUringDevFuseForgetHasNoReply) {
   auto channel = createChannel(/*numThreads=*/1);
   IoUringReader reader{*channel, fuse_};
   reader.start();
@@ -1104,7 +1215,7 @@ TEST_F(FuseChannelTest, ioUringDevFuseForgetHasNoReply) {
   reader.join();
 }
 
-TEST_F(FuseChannelTest, ioUringDevFuseBatchForgetHasNoReply) {
+TEST_P(FuseChannelTest, ioUringDevFuseBatchForgetHasNoReply) {
   auto channel = createChannel(/*numThreads=*/1);
   IoUringReader reader{*channel, fuse_};
   reader.start();
@@ -1115,7 +1226,7 @@ TEST_F(FuseChannelTest, ioUringDevFuseBatchForgetHasNoReply) {
   reader.join();
 }
 
-TEST_F(FuseChannelTest, ioUringDevFuseIdleStopRestoresFlags) {
+TEST_P(FuseChannelTest, ioUringDevFuseIdleStopRestoresFlags) {
   auto channel = createChannel(/*numThreads=*/1);
   const int originalFlags = fcntl(channel->getFuseDeviceFd(), F_GETFL);
   ASSERT_GE(originalFlags, 0);
@@ -1132,7 +1243,7 @@ TEST_F(FuseChannelTest, ioUringDevFuseIdleStopRestoresFlags) {
   EXPECT_EQ(originalFlags, fcntl(channel->getFuseDeviceFd(), F_GETFL));
 }
 
-TEST_F(FuseChannelTest, ioUringDevFuseStopBeforeStart) {
+TEST_P(FuseChannelTest, ioUringDevFuseStopBeforeStart) {
   auto channel = createChannel(/*numThreads=*/1);
   const int originalFlags = fcntl(channel->getFuseDeviceFd(), F_GETFL);
   ASSERT_GE(originalFlags, 0);
@@ -1147,7 +1258,7 @@ TEST_F(FuseChannelTest, ioUringDevFuseStopBeforeStart) {
   EXPECT_EQ(originalFlags, fcntl(channel->getFuseDeviceFd(), F_GETFL));
 }
 
-TEST_F(FuseChannelTest, ioUringDevFuseEofRestoresFlags) {
+TEST_P(FuseChannelTest, ioUringDevFuseEofRestoresFlags) {
   auto channel = createChannel(/*numThreads=*/1);
   const int originalFlags = fcntl(channel->getFuseDeviceFd(), F_GETFL);
   ASSERT_GE(originalFlags, 0);
@@ -1164,7 +1275,7 @@ TEST_F(FuseChannelTest, ioUringDevFuseEofRestoresFlags) {
   EXPECT_EQ(originalFlags, fcntl(channel->getFuseDeviceFd(), F_GETFL));
 }
 
-TEST_F(FuseChannelTest, ioUringDevFuseReplyAfterReaderStops) {
+TEST_P(FuseChannelTest, ioUringDevFuseReplyAfterReaderStops) {
   auto channel = createChannel(/*numThreads=*/1);
   IoUringReader reader{*channel, fuse_};
   reader.start();
@@ -1188,7 +1299,7 @@ TEST_F(FuseChannelTest, ioUringDevFuseReplyAfterReaderStops) {
 }
 #endif
 
-TEST_F(FuseChannelTest, interruptLookups) {
+TEST_P(FuseChannelTest, interruptLookups) {
   auto channel = createChannel();
   auto completeFuture = performInit(channel.get());
 
@@ -1221,18 +1332,18 @@ TEST_F(FuseChannelTest, interruptLookups) {
   }
 }
 
-TEST_F(FuseChannelTest, formatting_inode) {
+TEST_P(FuseChannelTest, formatting_inode) {
   FuseChannel::InvalidationEntry entry(
       InodeNumber(10), PathComponentPiece{"test"});
   EXPECT_EQ("(inode 10, child \"test\")", fmt::to_string(entry));
 }
 
-TEST_F(FuseChannelTest, formatting_dir) {
+TEST_P(FuseChannelTest, formatting_dir) {
   FuseChannel::InvalidationEntry entry(InodeNumber(20), 10, 100);
   EXPECT_EQ("(inode 20, offset 10, length 100)", fmt::to_string(entry));
 }
 
-TEST_F(FuseChannelTest, formatting_unknown) {
+TEST_P(FuseChannelTest, formatting_unknown) {
   FuseChannel::InvalidationEntry entry(InodeNumber(20), 10, 100);
   const auto originalType = entry.type;
   entry.type = static_cast<FuseChannel::InvalidationType>(11);
@@ -1242,7 +1353,7 @@ TEST_F(FuseChannelTest, formatting_unknown) {
 }
 
 #ifdef FUSE_MAX_PAGES
-TEST_F(FuseChannelTest, testMaxPagesNegotiation) {
+TEST_P(FuseChannelTest, testMaxPagesNegotiation) {
   constexpr uint32_t configuredMaxPages = 128;
   auto channel =
       createChannel(/*numThreads=*/2, /*fuseMaxPages=*/configuredMaxPages);
@@ -1270,7 +1381,7 @@ TEST_F(FuseChannelTest, testMaxPagesNegotiation) {
   EXPECT_EQ(configuredMaxPages, fuseStopData->fuseSettings.max_pages);
 }
 
-TEST_F(FuseChannelTest, testMaxPagesDefaultDisabled) {
+TEST_P(FuseChannelTest, testMaxPagesDefaultDisabled) {
   // Default fuseMaxPages=0 should NOT set FUSE_MAX_PAGES flag
   auto channel = createChannel(/*numThreads=*/2, /*fuseMaxPages=*/0);
 
@@ -1298,7 +1409,7 @@ TEST_F(FuseChannelTest, testMaxPagesDefaultDisabled) {
   EXPECT_EQ(0, fuseStopData->fuseSettings.max_pages);
 }
 
-TEST_F(FuseChannelTest, testMaxPagesClampedAt256) {
+TEST_P(FuseChannelTest, testMaxPagesClampedAt256) {
   // Values above 256 should be capped at 256 (kernel maximum)
   auto channel = createChannel(/*numThreads=*/2, /*fuseMaxPages=*/512);
 
@@ -1320,7 +1431,7 @@ TEST_F(FuseChannelTest, testMaxPagesClampedAt256) {
   EXPECT_EQ(256, fuseStopData->fuseSettings.max_pages);
 }
 
-TEST_F(FuseChannelTest, testMaxPagesKernelDoesNotSupport) {
+TEST_P(FuseChannelTest, testMaxPagesKernelDoesNotSupport) {
   // EdenFS wants max_pages but kernel doesn't advertise FUSE_MAX_PAGES
   auto channel = createChannel(/*numThreads=*/2, /*fuseMaxPages=*/128);
 
@@ -1347,7 +1458,7 @@ TEST_F(FuseChannelTest, testMaxPagesKernelDoesNotSupport) {
 #endif
 
 #ifdef FUSE_ALLOW_IDMAP
-TEST_F(FuseChannelTest, testAllowIdmapNegotiation) {
+TEST_P(FuseChannelTest, testAllowIdmapNegotiation) {
   auto channel = createChannel();
 
   // FUSE_ALLOW_IDMAP is bit 40, which lives in flags2 (bits 32..63 shifted
@@ -1374,7 +1485,7 @@ TEST_F(FuseChannelTest, testAllowIdmapNegotiation) {
       << "FUSE_ALLOW_IDMAP should be set when kernel advertises it";
 }
 
-TEST_F(FuseChannelTest, testAllowIdmapNotSetWhenKernelLacksSupport) {
+TEST_P(FuseChannelTest, testAllowIdmapNotSetWhenKernelLacksSupport) {
   auto channel = createChannel();
 
   // Kernel does not advertise FUSE_ALLOW_IDMAP (flags2=0)
@@ -1395,7 +1506,7 @@ TEST_F(FuseChannelTest, testAllowIdmapNotSetWhenKernelLacksSupport) {
 #endif
 
 #ifdef FUSE_HANDLE_KILLPRIV_V2
-TEST_F(FuseChannelTest, testHandleKillPrivV2Negotiation) {
+TEST_P(FuseChannelTest, testHandleKillPrivV2Negotiation) {
   auto channel = createChannel();
 
   auto completeFuture = performInit(
@@ -1413,7 +1524,7 @@ TEST_F(FuseChannelTest, testHandleKillPrivV2Negotiation) {
   EXPECT_TRUE(fuseStopData->fuseSettings.flags & FUSE_HANDLE_KILLPRIV_V2);
 }
 
-TEST_F(FuseChannelTest, testHandleKillPrivV2Disabled) {
+TEST_P(FuseChannelTest, testHandleKillPrivV2Disabled) {
   auto channel = createChannel(
       /*numThreads=*/2,
       /*fuseMaxPages=*/0,
@@ -1440,7 +1551,7 @@ TEST_F(FuseChannelTest, testHandleKillPrivV2Disabled) {
 }
 #endif
 
-TEST_F(FuseChannelTest, zeroInvalidationThreadsUsesOneWorker) {
+TEST_P(FuseChannelTest, zeroInvalidationThreadsUsesOneWorker) {
   auto channelPtr = createChannel(
       /*numThreads=*/2,
       /*fuseMaxPages=*/0,
@@ -1456,7 +1567,7 @@ TEST_F(FuseChannelTest, zeroInvalidationThreadsUsesOneWorker) {
   EXPECT_EQ(1, channel.numInvalidationThreads_);
 }
 
-TEST_F(FuseChannelTest, excessiveInvalidationThreadsAreCapped) {
+TEST_P(FuseChannelTest, excessiveInvalidationThreadsAreCapped) {
   auto channel = createChannel(
       /*numThreads=*/2,
       /*fuseMaxPages=*/0,
@@ -1467,5 +1578,13 @@ TEST_F(FuseChannelTest, excessiveInvalidationThreadsAreCapped) {
 
   EXPECT_EQ(64, channel->numInvalidationThreads_);
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    RequestCount,
+    FuseChannelTest,
+    ::testing::Bool(),
+    [](const ::testing::TestParamInfo<bool>& info) {
+      return info.param ? "Atomic" : "Locked";
+    });
 
 } // namespace facebook::eden

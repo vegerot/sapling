@@ -9,17 +9,19 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <fb303/ServiceData.h>
 #include <folly/ScopeGuard.h>
 #include <folly/io/IOBuf.h>
-#include <folly/test/TestUtils.h>
+#include <folly/testing/TestUtils.h>
 #include <gtest/gtest.h>
 
 #include "eden/common/utils/FaultInjector.h"
@@ -169,6 +171,36 @@ class FSKitDispatcherTest : public ::testing::Test {
 };
 
 } // namespace
+
+TEST_F(FSKitDispatcherTest, unmountDuringTakeoverChannelSetup) {
+  auto& mount = *mount_.getEdenMount();
+  auto& faults = mount_.getServerState()->getFaultInjector();
+  faults.injectBlock("failMountInitialization", ".*", /*count=*/1);
+  auto takeover = std::async(std::launch::async, [&] {
+    mount.takeoverFsKit(FSKitChannelData{}).get(kWait);
+  });
+  SCOPE_EXIT {
+    faults.removeFault("failMountInitialization", ".*");
+    faults.unblock("failMountInitialization", ".*");
+  };
+  ASSERT_TRUE(faults.waitUntilBlocked("failMountInitialization", kWait));
+
+  EXPECT_TRUE(mount.getTakeoverRefusal(
+      kSupportedCapabilities & ~TakeoverCapabilities::FSKIT));
+  EXPECT_FALSE(mount.getTakeoverRefusal(
+      kSupportedCapabilities | TakeoverCapabilities::FSKIT));
+  auto unmount = mount.unmount({}).via(mount_.getServerExecutor().get());
+  mount_.drainServerExecutor();
+  EXPECT_FALSE(unmount.isReady());
+
+  faults.unblockWithError(
+      "failMountInitialization",
+      ".*",
+      folly::make_exception_wrapper<std::runtime_error>(
+          "channel setup failed"));
+  EXPECT_THROW(takeover.get(), std::runtime_error);
+  EXPECT_NO_THROW(std::move(unmount).getVia(mount_.getServerExecutor().get()));
+}
 
 TEST_F(FSKitDispatcherTest, lookupGetattrReaddir) {
   auto [dirIno, dirStat, dirName] =
@@ -512,9 +544,6 @@ TEST_F(FSKitDispatcherTest, createWriteReadUnlink) {
       dispatcher_->write(ino, folly::IOBuf::copyBuffer("abc"), 0, context_));
   EXPECT_EQ(3, written);
 
-  get(dispatcher_->fsync(ino, false, context_));
-  get(dispatcher_->fsync(ino, true, context_));
-
   auto res = get(dispatcher_->read(ino, 4096, 0, context_));
   EXPECT_EQ("abc", res.data->moveToFbString().toStdString());
 
@@ -823,6 +852,9 @@ struct FSKitDispatcherImplTest : ::testing::Test {
     mount.setMountProtocol(MountProtocol::FSKIT);
     FakeTreeBuilder builder;
     builder.setFile("file.txt", kContents);
+    builder.setFile("dir/file.txt", kContents);
+    builder.setFile("restricted/file.txt", kContents);
+    builder.setDirIsRestricted("restricted");
     mount.initialize(builder);
     dispatcher =
         std::make_unique<FSKitDispatcherImpl>(mount.getEdenMount().get());
@@ -836,6 +868,15 @@ struct FSKitDispatcherImplTest : ::testing::Test {
             ObjectFetchContext::getNullContext())
         .get(0ms)
         .ino;
+  }
+
+  std::optional<FSKitDispatcher::LookupRes> lookupIfExists(
+      InodeNumber dir,
+      std::string_view name) {
+    return dispatcher
+        ->lookupIfExists(
+            dir, PathComponent{name}, ObjectFetchContext::getNullContext())
+        .get(0ms);
   }
 
   // The extension's reference lifecycle that produces this call order: FSKit
@@ -1010,6 +1051,58 @@ TEST_F(FSKitDispatcherAppleDoubleTest, renameRejectsNamesTheOverlayDiscards) {
   EXPECT_TRUE(mount.hasFileAt("report"));
   EXPECT_FALSE(mount.hasFileAt("._report"));
   dispatcher->reclaim(ino, 1);
+}
+
+TEST_F(FSKitDispatcherImplTest, setattrOfDirectoryReportsItsLinkCount) {
+  const auto dir = mount.getTreeInode("dir"_relpath)->getNodeId();
+  DesiredMetadata mode;
+  mode.mode = S_IFDIR | 0755;
+  const auto st =
+      dispatcher->setattr(dir, mode, ObjectFetchContext::getNullContext())
+          .get(0ms);
+  // dir/file.txt plus "." and "..".
+  EXPECT_EQ(3, st.st_nlink);
+}
+
+TEST_F(FSKitDispatcherImplTest, refusesFseventsdLogDirectoryAtTheRoot) {
+  const auto& context = ObjectFetchContext::getNullContext();
+  const PathComponent name{".fseventsd"};
+
+  EXPECT_THROW_ERRNO(
+      dispatcher->mkdir(kRootNodeId, name, 0700, context).get(0ms), EACCES);
+  EXPECT_FALSE(lookupIfExists(kRootNodeId, ".fseventsd").has_value());
+
+  // fseventsd keeps its log only at the root of a volume.
+  const auto dir = mount.getTreeInode("dir"_relpath)->getNodeId();
+  const auto created = dispatcher->mkdir(dir, name, 0700, context).get(0ms);
+  EXPECT_TRUE(S_ISDIR(created.attr.st_mode));
+  dispatcher->reclaim(created.ino, 1);
+}
+
+TEST_F(FSKitDispatcherImplTest, lookupIfExistsReportsMissingNameAsEmpty) {
+  EXPECT_FALSE(lookupIfExists(kRootNodeId, "missing").has_value());
+
+  auto found = lookupIfExists(kRootNodeId, "file.txt");
+  ASSERT_TRUE(found.has_value());
+  auto file = mount.getFileInode("file.txt"_relpath);
+  EXPECT_EQ(file->getNodeId(), found->ino);
+  EXPECT_EQ(1u, file->debugGetFsRefcount());
+}
+
+TEST_F(FSKitDispatcherImplTest, lookupIfExistsResolvesDotEdenOutsideRoot) {
+  auto dir = mount.getTreeInode("dir"_relpath)->getNodeId();
+  auto found = lookupIfExists(dir, ".eden");
+  ASSERT_TRUE(found.has_value());
+  auto thisDir = mount.getInode(".eden/this-dir"_relpath);
+  EXPECT_EQ(thisDir->getNodeId(), found->ino);
+  EXPECT_EQ(".eden"_pc, found->name);
+}
+
+TEST_F(FSKitDispatcherImplTest, lookupIfExistsLeavesRestrictedDirToLookup) {
+  // A restricted directory rechecks permission before its entries are
+  // consulted, so a miss comes back as getOrLoadChild's error.
+  auto restricted = mount.getTreeInode("restricted"_relpath)->getNodeId();
+  EXPECT_THROW_ERRNO(lookupIfExists(restricted, "missing"), ENOENT);
 }
 
 } // namespace facebook::eden

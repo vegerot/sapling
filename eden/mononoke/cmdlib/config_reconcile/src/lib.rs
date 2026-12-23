@@ -115,11 +115,15 @@ pub trait ConfigSource {
 pub trait RepoManager: Sync {
     /// Names of repos currently loaded here.
     fn loaded_names(&self) -> HashSet<String>;
-    /// Build `name` from its live config and insert it. `deep` selects
-    /// replace-if-present (deep: never resurrects a repo ShardManager dropped
-    /// mid-build) vs insert-or-replace (shallow). Returns the applied generation, `None` if
-    /// a deep repo was absent at apply time (skipped), or `Err` if the build
-    /// failed (non-destructive: the previously-serving repo, if any, stays live).
+    /// Build `name` from its live config and install it only where nothing
+    /// else holds it: a repo built here is rebuilt in its own slot, replacing
+    /// only the repo its config was compared with, and an absent shallow
+    /// (`!deep`) repo is added only if it is still absent. An unbuilt deep or
+    /// registered repo is left to build on its first request. Returns the
+    /// applied generation, `None` if nothing was installed (skipped: the repo
+    /// is unbuilt, ShardManager dropped it, it was added or built again, or a
+    /// slot was registered meanwhile), or `Err` if the build failed
+    /// (non-destructive: the previously-serving repo, if any, stays live).
     async fn build_and_apply(&self, name: &str, deep: bool) -> Result<Option<RepoGeneration>>;
     /// Remove `name` from the loaded set and evict its cached config.
     fn drop_repo(&self, name: &str);
@@ -171,7 +175,8 @@ pub struct ReconcileOutcome {
     pub built: usize,
     pub rebuilt: usize,
     pub dropped: usize,
-    pub failed: Vec<String>,
+    /// Repos whose build failed this pass, with why.
+    pub failed: Vec<(String, anyhow::Error)>,
     /// Loaded repos waiting for their splay offset.
     pub deferred: usize,
     /// When the earliest waiting repo is due; `None` when none is waiting.
@@ -370,16 +375,16 @@ pub async fn reconcile<C: ConfigSource, M: RepoManager>(
                     RepoAction::Drop => {}
                 }
             }
-            // Deep repo absent at apply (ShardManager dropped it mid-build) — skip.
+            // Nothing installed (see `RepoManager::build_and_apply`) — skip.
             Ok(None) => {}
-            Err(_) => {
+            Err(e) => {
                 let (serving, attempts) = match state.get(&name) {
                     Some(RepoState::Failed { serving, attempts }) => (*serving, attempts + 1),
                     Some(RepoState::Loaded { generation }) => (Some(*generation), 1),
                     None => (None, 1),
                 };
                 state.insert(name.clone(), RepoState::Failed { serving, attempts });
-                outcome.failed.push(name);
+                outcome.failed.push((name, e));
             }
         }
     }

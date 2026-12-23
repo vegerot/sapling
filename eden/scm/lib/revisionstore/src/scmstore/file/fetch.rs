@@ -12,10 +12,12 @@ use std::time::Instant;
 
 use anyhow::Result;
 use anyhow::anyhow;
+use anyhow::bail;
 use async_runtime::block_on;
 use async_runtime::spawn_blocking;
 use async_runtime::stream_to_iter;
 use blob::Blob;
+use cas_client::CasBatch;
 use cas_client::CasDigest;
 use cas_client::CasDigestType;
 use cas_client::CasFetchManager;
@@ -23,9 +25,12 @@ use cas_client::CasFetchOutcome;
 use edenapi::SaplingRemoteApiError;
 use edenapi_types::FileResponse;
 use edenapi_types::FileSpec;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryFutureExt;
 use futures::stream;
+use futures::stream::BoxStream;
+use futures::stream::Fuse;
 use minibytes::Bytes;
 use progress_model::ProgressBar;
 use smallvec::SmallVec;
@@ -62,6 +67,7 @@ use crate::scmstore::fetch::MaxFetchCount;
 use crate::scmstore::fetch::fan_out_cloned;
 use crate::scmstore::file::LazyFile;
 use crate::scmstore::file::metrics::FileStoreFetchMetrics;
+use crate::scmstore::metrics::FetchMetrics;
 use crate::scmstore::metrics::StoreLocation;
 use crate::scmstore::value::StoreValue;
 use crate::util;
@@ -70,6 +76,10 @@ use crate::util;
 const FILE_CACHE_THRESHOLD: usize = 100;
 const REMOTE_PROCESS_BATCH_SIZE: usize = 32;
 const REMOTE_PROCESS_CONCURRENCY: usize = 4;
+/// Bytes of CAS results, by their digests' declared sizes, after which
+/// `fetch_cas` takes no more of the batches already waiting before it processes
+/// them: a request's worth at the default `cas.max-batch-bytes`.
+const REMOTE_PROCESS_READY_BYTES: u64 = 8 << 20;
 
 pub struct FetchState<'a> {
     common: CommonFetchState<'a, StoreFile>,
@@ -209,7 +219,6 @@ impl<'a> FetchState<'a> {
 
                 match res {
                     Ok(Some(entry)) => {
-                        self.metrics.indexedlog.store(loc).hit(1);
                         found += 1;
 
                         if entry.metadata().is_lfs() && self.lfs_enabled {
@@ -218,11 +227,8 @@ impl<'a> FetchState<'a> {
                             return Some(LazyFile::IndexedLog(entry, format).into());
                         }
                     }
-                    Ok(None) => {
-                        self.metrics.indexedlog.store(loc).miss(1);
-                    }
+                    Ok(None) => {}
                     Err(err) => {
-                        self.metrics.indexedlog.store(loc).err(1);
                         errors += 1;
                         if error.is_none() {
                             error.replace(format!("{key}: {err}"));
@@ -250,13 +256,12 @@ impl<'a> FetchState<'a> {
             );
         }
 
-        self.metrics.indexedlog.store(loc).fetch(count);
-
-        self.metrics
-            .indexedlog
-            .store(loc)
-            .time_from_duration(fetch_start.elapsed())
-            .ok();
+        let metrics = self.metrics.indexedlog.store(loc);
+        metrics.fetch(count);
+        metrics.hit(found);
+        metrics.miss(count - found - errors);
+        metrics.err(errors);
+        metrics.time_from_duration(fetch_start.elapsed()).ok();
 
         if found != 0 {
             debug!(
@@ -324,15 +329,11 @@ impl<'a> FetchState<'a> {
                 };
                 match res {
                     Ok(Some(aux)) => {
-                        self.metrics.aux.store(loc).hit(1);
                         found += 1;
                         return Some(aux.into());
                     }
-                    Ok(None) => {
-                        self.metrics.aux.store(loc).miss(1);
-                    }
+                    Ok(None) => {}
                     Err(err) => {
-                        self.metrics.aux.store(loc).err(1);
                         errors += 1;
                         if error.is_none() {
                             error.replace(format!("{key}: {err}"));
@@ -356,13 +357,12 @@ impl<'a> FetchState<'a> {
             },
         );
 
-        self.metrics.aux.store(loc).fetch(count);
-
-        self.metrics
-            .aux
-            .store(loc)
-            .time_from_duration(fetch_start.elapsed())
-            .ok();
+        let metrics = self.metrics.aux.store(loc);
+        metrics.fetch(count);
+        metrics.hit(found);
+        metrics.miss(count - found - errors);
+        metrics.err(errors);
+        metrics.time_from_duration(fetch_start.elapsed()).ok();
 
         if found != 0 {
             debug!("    Found = {found}", found = found);
@@ -401,8 +401,6 @@ impl<'a> FetchState<'a> {
                     Ok(Some(entry)) => {
                         bar.increase_position(1);
                         // TODO(meyer): Make found behavior w/r/t LFS pointers and content consistent
-                        self.metrics.lfs.store(loc).hit(1);
-
                         match entry {
                             LfsStoreEntry::PointerAndBlob(ptr, blob) => {
                                 found += 1;
@@ -417,12 +415,10 @@ impl<'a> FetchState<'a> {
                     }
                     Ok(None) => {
                         bar.increase_position(1);
-                        self.metrics.lfs.store(loc).miss(1);
                         None
                     }
                     Err(err) => {
                         bar.increase_position(1);
-                        self.metrics.lfs.store(loc).err(1);
                         error_count += 1;
                         if first_error.is_none() {
                             first_error.replace(format!("{key}: {err}"));
@@ -433,7 +429,11 @@ impl<'a> FetchState<'a> {
                 }
             });
 
-        self.metrics.lfs.store(loc).fetch(count);
+        let metrics = self.metrics.lfs.store(loc);
+        metrics.fetch(count);
+        metrics.hit(found + pointers);
+        metrics.miss(count - found - pointers - error_count);
+        metrics.err(error_count);
 
         debug!(
             "Checked store LFS ({cache}) - Count = {count}",
@@ -444,11 +444,7 @@ impl<'a> FetchState<'a> {
             count = count,
         );
 
-        self.metrics
-            .lfs
-            .store(loc)
-            .time_from_duration(fetch_start.elapsed())
-            .ok();
+        metrics.time_from_duration(fetch_start.elapsed()).ok();
 
         if found != 0 {
             debug!("    Found = {found}", found = found);
@@ -801,7 +797,7 @@ impl<'a> FetchState<'a> {
         }
 
         let digests: Vec<_> = digest_to_keys.keys().copied().collect();
-        let Some((guard, mut batches)) = cas_manager.fetch(&digests, CasDigestType::File) else {
+        let Some((guard, batches)) = cas_manager.fetch(&digests, CasDigestType::File) else {
             tracing::debug!(
                 target: "cas_client",
                 keys = keys_fetch_count,
@@ -819,30 +815,31 @@ impl<'a> FetchState<'a> {
         let start = Instant::now();
         let bar = ProgressBar::new_adhoc("CAS", digests.len() as u64, "files");
 
-        while let Some(batch) = block_on(batches.next()) {
-            requests += 1;
-            let batch = match batch {
-                Ok(batch) => batch,
-                Err(error) => {
-                    healthy = false;
-                    errors += 1;
-                    tracing::warn!(
-                        target: "cas_client",
-                        ?error,
-                        "CAS batch fetch failed; falling back to EdenAPI"
-                    );
-                    continue;
-                }
-            };
-            self.metrics.cas_backend.update(&batch.backend_stats);
+        let mut batches = batches.fuse();
+        while let Some(ready) = block_on(Self::next_ready_batches(&mut batches)) {
+            let mut files_to_process = Vec::new();
+            for batch in ready {
+                requests += 1;
+                let batch = match batch {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        healthy = false;
+                        errors += 1;
+                        tracing::warn!(
+                            target: "cas_client",
+                            ?error,
+                            "CAS batch fetch failed; falling back to EdenAPI"
+                        );
+                        continue;
+                    }
+                };
+                self.metrics.cas_backend.update(&batch.backend_stats);
 
-            let files_to_process = batch
-                .results
-                .into_iter()
-                .filter_map(|(digest, result)| {
+                let files = batch.results.into_iter().filter_map(|(digest, result)| {
                     bar.increase_position(1);
                     let Some(keys) = pending.remove(&digest) else {
                         healthy = false;
+                        guard.reject();
                         tracing::error!(
                             target: "cas_client",
                             ?digest,
@@ -873,11 +870,13 @@ impl<'a> FetchState<'a> {
                             None
                         }
                     }
-                })
-                .collect::<Vec<_>>();
+                });
+                files_to_process.extend(files);
+            }
 
             let file_cache = self.file_cache.clone();
             let ignore_result = self.fctx.mode().ignore_result();
+            let cas_metrics = self.metrics.cas;
             // Cache compression is CPU intensive. Process bounded groups in parallel so CAS
             // responses do not queue in memory behind the coordinator thread.
             let processed_files = stream::iter(files_to_process)
@@ -896,6 +895,7 @@ impl<'a> FetchState<'a> {
                                         content.clone(),
                                         file_cache,
                                         ignore_result,
+                                        cas_metrics,
                                     )
                                 })
                             })
@@ -972,14 +972,44 @@ impl<'a> FetchState<'a> {
         );
     }
 
+    /// The next batch of CAS results and the batches already waiting behind it,
+    /// until they hold enough results to fill every processing slot, or
+    /// `REMOTE_PROCESS_READY_BYTES`. Never waits for more. A call that takes the
+    /// last batches sees the stream end, and the next call polls it again, so it
+    /// must be fused.
+    async fn next_ready_batches(
+        batches: &mut Fuse<BoxStream<'_, Result<CasBatch>>>,
+    ) -> Option<Vec<Result<CasBatch>>> {
+        let size = |batch: &Result<CasBatch>| {
+            batch.as_ref().map_or((0, 0), |batch| {
+                let bytes = batch.results.iter().map(|(digest, _)| digest.size).sum();
+                (batch.results.len(), bytes)
+            })
+        };
+        let mut ready = vec![batches.next().await?];
+        let (mut count, mut bytes) = size(&ready[0]);
+        while count < REMOTE_PROCESS_BATCH_SIZE * REMOTE_PROCESS_CONCURRENCY
+            && bytes < REMOTE_PROCESS_READY_BYTES
+            && let Some(Some(batch)) = batches.next().now_or_never()
+        {
+            let (more, more_bytes) = size(&batch);
+            count += more;
+            bytes += more_bytes;
+            ready.push(batch);
+        }
+        Some(ready)
+    }
+
     fn process_cas_file(
         key: Key,
         aux_data: FileAuxData,
         content: Blob,
         file_cache: Option<&IndexedLogHgIdDataStore>,
         ignore_result: bool,
+        metrics: &FetchMetrics,
     ) -> (Key, Result<(StoreFile, Option<Entry>)>) {
         let result = (|| {
+            check_cas_file_header(&aux_data, &content).inspect_err(|_| metrics.invalid(1))?;
             let mut file = StoreFile {
                 content: Some(LazyFile::Raw(content)),
                 aux_data: Some(aux_data),
@@ -1249,6 +1279,25 @@ fn sapling_remote_api_error_key(err: &SaplingRemoteApiError) -> Option<Key> {
     }
 }
 
+/// Errors if `aux_data` has an empty header for `content` that starts with the hg metadata marker.
+/// Sapling always stores such content behind an escape block, `\x01\n\x01\n`, so caching the
+/// blob rebuilt from the empty header under the filenode would change the file for every later read.
+fn check_cas_file_header(aux_data: &FileAuxData, content: &Blob) -> Result<()> {
+    if aux_data
+        .file_header_metadata
+        .as_ref()
+        .is_some_and(|header| !header.is_empty())
+    {
+        return Ok(());
+    }
+
+    let mut prefix = [0; 2];
+    if content.copy_range(0, &mut prefix) == prefix.len() && &prefix == b"\x01\n" {
+        bail!("empty file header for content that starts with the hg metadata marker");
+    }
+    Ok(())
+}
+
 impl FetchState<'_> {
     // Flush pending files to indexedlog file cache. This appends to the indexedlog in-memory
     // buffer, but will not necessarily sync the logs to disk.
@@ -1273,5 +1322,73 @@ impl Drop for FetchState<'_> {
         self.flush_to_indexedlog();
 
         self.common.results(std::mem::take(&mut self.errors), false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cas_file_header_checks_the_marker_across_chunks() -> Result<()> {
+        let mut aux = FileAuxData {
+            file_header_metadata: Some(Bytes::new()),
+            ..Default::default()
+        };
+        let mut builder = blob::Builder::new();
+        builder.append(Bytes::from_static(b"\x01"));
+        builder.append(Bytes::from_static(b"\ntext"));
+        let content = builder.into_blob();
+        assert!(check_cas_file_header(&aux, &content).is_err());
+
+        aux.file_header_metadata = Some(Bytes::from_static(b"\x01\n\x01\n"));
+        check_cas_file_header(&aux, &content)
+    }
+
+    #[test]
+    fn cas_file_header_accepts_unescaped_content() -> Result<()> {
+        let aux = FileAuxData {
+            file_header_metadata: Some(Bytes::new()),
+            ..Default::default()
+        };
+        for data in [b"".as_slice(), b"\x01", b"\x01xtext"] {
+            check_cas_file_header(&aux, &Blob::from_static(data))?;
+        }
+        Ok(())
+    }
+
+    /// A batch of `count` results of `size` bytes each.
+    fn batch(count: usize, size: u64) -> Result<CasBatch> {
+        let results = (0..count)
+            .map(|_| {
+                let digest = CasDigest {
+                    hash: [0; 32].into(),
+                    size,
+                };
+                (digest, Ok(None))
+            })
+            .collect();
+        Ok(CasBatch {
+            backend_stats: Default::default(),
+            results,
+        })
+    }
+
+    #[test]
+    fn takes_ready_batches_until_every_processing_slot_or_a_requests_worth_of_bytes() {
+        let taken = |batches: Vec<Result<CasBatch>>| {
+            let mut batches = stream::iter(batches).boxed().fuse();
+            block_on(FetchState::next_ready_batches(&mut batches)).map_or(0, |ready| ready.len())
+        };
+        assert_eq!(
+            taken((0..20).map(|_| batch(13, 1_000)).collect()),
+            10,
+            "small results: batches until they hold 128 results, one for every processing slot"
+        );
+        assert_eq!(
+            taken((0..20).map(|_| batch(2, 1 << 20)).collect()),
+            4,
+            "large results: batches until they hold 8 MiB, about what one request holds"
+        );
     }
 }

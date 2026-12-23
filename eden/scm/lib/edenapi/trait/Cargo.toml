@@ -14,10 +14,10 @@ exclude = ["BUCK"]
 name = "edenapi_trait"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 futures = { version = "0.3.34", features = ["async-await", "std"], default-features = false }
-http = "1.5.0"
+http = "1.6.0"
 sapling-auth = { version = "0.1.0", path = "../../auth" }
 sapling-configmodel = { version = "0.2.0", path = "../../config/model" }
 sapling-edenapi_types = { version = "0.1.0", path = "../types" }

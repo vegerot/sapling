@@ -15,6 +15,7 @@
 use std::process::ExitCode;
 use std::process::ExitStatus;
 
+pub(crate) mod acls;
 pub(crate) mod binaries;
 pub(crate) mod client;
 pub(crate) mod config;
@@ -27,6 +28,7 @@ pub(crate) mod knobs;
 pub(crate) mod logs;
 pub(crate) mod passthrough;
 pub(crate) mod port;
+pub(crate) mod source_of_truth;
 pub(crate) mod start;
 pub(crate) mod status;
 

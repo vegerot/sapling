@@ -36,6 +36,11 @@ class FSKitDispatcherImpl final : public FSKitDispatcher {
       PathComponent name,
       const ObjectFetchContextPtr& context) override;
 
+  ImmediateFuture<std::optional<LookupRes>> lookupIfExists(
+      InodeNumber dir,
+      PathComponent name,
+      const ObjectFetchContextPtr& context) override;
+
   ImmediateFuture<std::string> readlink(
       InodeNumber ino,
       const ObjectFetchContextPtr& context) override;
@@ -50,11 +55,6 @@ class FSKitDispatcherImpl final : public FSKitDispatcher {
       InodeNumber ino,
       std::unique_ptr<folly::IOBuf> data,
       FileOffset offset,
-      const ObjectFetchContextPtr& context) override;
-
-  ImmediateFuture<folly::Unit> fsync(
-      InodeNumber ino,
-      bool datasync,
       const ObjectFetchContextPtr& context) override;
 
   ImmediateFuture<CreateRes> create(

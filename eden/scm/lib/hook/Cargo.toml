@@ -14,9 +14,9 @@ exclude = ["BUCK"]
 name = "hook"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 base64 = { version = "0.23.1", features = ["alloc"] }
-erased-serde = "0.4.11"
+erased-serde = "0.4.12"
 sapling-clientinfo = { version = "0.1.0", path = "../clientinfo" }
 sapling-configmodel = { version = "0.2.0", path = "../config/model" }
 sapling-distributed-tracing = { version = "0.1.0", path = "../distributed-tracing" }
@@ -27,5 +27,5 @@ sapling-minibytes = { version = "0.2.0", path = "../minibytes" }
 sapling-repo = { version = "0.1.0", path = "../repo" }
 sapling-spawn-ext = { version = "0.1.0", path = "../spawn-ext" }
 sapling-sysutil = { version = "0.1.0", path = "../util/sysutil" }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }

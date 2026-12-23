@@ -18,6 +18,7 @@ pub mod layering;
 
 pub use convert::Convert;
 
+pub use crate::config::ConfigFor;
 pub use crate::config::RepoConfigEntry;
 pub use crate::config::RepoConfigs;
 pub use crate::config::ResolvedRepoConfig;
@@ -34,11 +35,13 @@ pub use crate::config::resolve_repo_config_with_provenance;
 pub use crate::config::resolve_repo_spec_with_provenance;
 pub use crate::config_hash::SharedGenerations;
 pub use crate::config_hash::spec_hash;
+pub use crate::convert::per_service::sharded_service;
 pub use crate::deployment::ConfigRoot;
 pub use crate::deployment::DeploymentLocation;
 pub use crate::deployment::ServiceManifest;
 pub use crate::deployment::ServiceView;
 pub use crate::deployment::deployment_config_handle;
+pub use crate::deployment::repo_profile;
 pub use crate::deployment::repo_services;
 pub use crate::deployment::service_view;
 pub use crate::errors::ConfigurationError;

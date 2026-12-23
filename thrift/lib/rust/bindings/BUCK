@@ -1,0 +1,17 @@
+load(":defs.bzl", "binding_crate", "bindings_genrule")
+
+oncall("rust_thrift")
+
+bindings_genrule()
+
+binding_crate("scope")
+binding_crate("id")
+binding_crate("thrift", deps = ["scope"])
+binding_crate("cpp", deps = ["scope", "thrift"])
+binding_crate("python", deps = ["scope"])
+binding_crate("rust", deps = ["scope"])
+binding_crate("standard", deps = ["rust"])
+binding_crate("type_rep", deps = ["id", "python", "rust", "standard", "thrift"])
+binding_crate("type_", deps = ["type_rep"])
+binding_crate("any_rep", deps = ["python", "rust", "standard", "thrift", "type_"])
+binding_crate("rpc_metadata", subdir = "RpcMetadata", deps = ["cpp", "thrift"])

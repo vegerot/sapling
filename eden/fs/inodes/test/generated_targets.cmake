@@ -19,7 +19,7 @@ eden_add_test(eden_fs_inodes_test_checkout
     Folly::folly_executors_manual_executor
     Folly::folly_portability_unistd
     Folly::folly_scope_guard
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_config
     eden_fs_inodes
     eden_fs_journal
@@ -47,7 +47,7 @@ eden_add_test(eden_fs_inodes_test_checkout_cancellation
     Folly::folly_cancellation_token
     Folly::folly_executors_manual_executor
     Folly::folly_futures_core
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_config
     eden_fs_inodes
     eden_fs_store_context
@@ -96,7 +96,7 @@ eden_add_test(eden_fs_inodes_test_diff
     Folly::folly_coro_task
     Folly::folly_exception_wrapper
     Folly::folly_logging_logging
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_config
     eden_fs_inodes
     eden_fs_journal
@@ -115,8 +115,8 @@ eden_add_test(eden_fs_inodes_test_eden_dispatcher
     EdenDispatcherTest.cpp
   DEPS
     ${LIBGMOCK_LIBRARIES}
-    Folly::folly_test_test_utils
     Folly::folly_testing_test_util
+    Folly::folly_testing_test_utils
     eden_fs_fuse
     eden_fs_inodes
     eden_fs_model
@@ -181,15 +181,18 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)
       Folly::folly_file
       Folly::folly_futures_core
       Folly::folly_futures_future_splitter
+      Folly::folly_io_async_scoped_event_base_thread
       Folly::folly_range
       Folly::folly_scope_guard
-      Folly::folly_test_test_utils
+      Folly::folly_synchronization_baton
+      Folly::folly_testing_test_utils
       eden_fs_config
       eden_fs_fuse
       eden_fs_inodes
       eden_fs_journal
       eden_fs_model_testutil
       eden_fs_store
+      eden_fs_store_context
       eden_fs_testharness_fake_backing_store_and_tree_builder
       eden_fs_testharness_fake_fuse
       eden_fs_testharness_fake_privhelper
@@ -208,7 +211,7 @@ eden_add_test(eden_fs_inodes_test_file_inode
     Folly::folly_coro_gtest_helpers
     Folly::folly_range
     Folly::folly_scope_guard
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_inodes
     eden_fs_journal
     eden_fs_store
@@ -234,7 +237,8 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
       Folly::folly_io_async_async_base
       Folly::folly_io_async_scoped_event_base_thread
       Folly::folly_logging_logging
-      Folly::folly_test_test_utils
+      Folly::folly_testing_test_utils
+      eden_fs_inodes
       eden_fs_testharness_fake_backing_store_and_tree_builder
       eden_fs_testharness_fake_fuse
       eden_fs_testharness_test_mount
@@ -255,8 +259,8 @@ eden_add_test(eden_fs_inodes_test_glob_node
     Folly::folly_coro_invoke
     Folly::folly_coro_task
     Folly::folly_range
-    Folly::folly_test_test_utils
     Folly::folly_testing_test_util
+    Folly::folly_testing_test_utils
     Folly::folly_try
     eden_fs_inodes
     eden_fs_model_testutil
@@ -283,8 +287,8 @@ eden_add_test(eden_fs_inodes_test_virtual_inode_loader
   DEPS
     ${LIBGMOCK_LIBRARIES}
     Folly::folly_coro_gtest_helpers
-    Folly::folly_test_test_utils
     Folly::folly_testing_test_util
+    Folly::folly_testing_test_utils
     eden_fs_inodes
     eden_fs_testharness_fake_backing_store_and_tree_builder
     eden_fs_testharness_test_checks
@@ -298,7 +302,7 @@ eden_add_test(eden_fs_inodes_test_inode_map
     ${LIBGMOCK_LIBRARIES}
     Folly::folly_portability
     Folly::folly_string
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_config
     eden_fs_inodes
     eden_fs_store_context
@@ -315,7 +319,7 @@ eden_add_test(eden_fs_inodes_test_inode_ptr
     InodePtrTest.cpp
   DEPS
     ${LIBGMOCK_LIBRARIES}
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_inodes
     eden_fs_testharness_fake_backing_store_and_tree_builder
     eden_fs_testharness_test_mount
@@ -327,8 +331,8 @@ eden_add_test(eden_fs_inodes_test_inode_table
   DEPS
     ${LIBGMOCK_LIBRARIES}
     Folly::folly_chrono_conv
-    Folly::folly_test_test_utils
     Folly::folly_testing_test_util
+    Folly::folly_testing_test_utils
     eden_fs_inodes
     eden_fs_telemetry_stats
 )
@@ -398,9 +402,9 @@ eden_add_test(eden_fs_inodes_test_overlay
     Folly::folly_scope_guard
     Folly::folly_synchronization_baton
     Folly::folly_synchronization_lifo_sem
-    Folly::folly_test_test_utils
     Folly::folly_test_util
     Folly::folly_testing_test_util
+    Folly::folly_testing_test_utils
     eden_fs_config
     eden_fs_inodes
     eden_fs_inodes_fscatalog_fsinodecatalog
@@ -447,7 +451,7 @@ eden_add_test(eden_fs_inodes_test_remove
     ${LIBGMOCK_LIBRARIES}
     Folly::folly_portability_unistd
     Folly::folly_synchronization_baton
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_inodes
     eden_fs_journal
     eden_fs_store_context
@@ -462,7 +466,7 @@ eden_add_test(eden_fs_inodes_test_rename
   DEPS
     ${LIBGMOCK_LIBRARIES}
     Folly::folly_string
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_inodes
     eden_fs_store_context
     eden_fs_testharness_fake_backing_store_and_tree_builder
@@ -476,7 +480,7 @@ eden_add_test(eden_fs_inodes_test_symlink
   DEPS
     ${LIBGMOCK_LIBRARIES}
     Folly::folly_string
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_inodes
     eden_fs_store_context
     eden_fs_testharness_fake_backing_store_and_tree_builder
@@ -494,6 +498,7 @@ if (WIN32)
       Folly::folly_portability_windows
       eden_fs_inodes
       eden_fs_journal
+      eden_fs_prjfs
       eden_fs_store_context
       eden_fs_testharness_fake_backing_store_and_tree_builder
       eden_fs_testharness_test_mount
@@ -520,7 +525,7 @@ eden_add_test(eden_fs_inodes_test_tree_inode
     Folly::folly_exception
     Folly::folly_executors_manual_executor
     Folly::folly_random
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_fuse
     eden_fs_inodes
     eden_fs_model
@@ -548,7 +553,7 @@ eden_add_test(eden_fs_inodes_test_virtual_inode
     Folly::folly_exception
     Folly::folly_executors_manual_executor
     Folly::folly_random
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_config
     eden_fs_digest_blake3_hash
     eden_fs_fuse
@@ -558,6 +563,7 @@ eden_add_test(eden_fs_inodes_test_virtual_inode
     eden_fs_store_context
     eden_fs_testharness_fake_backing_store_and_tree_builder
     eden_fs_testharness_inode_unloader
+    eden_fs_testharness_stored_object
     eden_fs_testharness_test_checks
     eden_fs_testharness_test_mount
     eden_service_thrift_cpp
@@ -570,7 +576,7 @@ eden_add_test(eden_fs_inodes_test_unload
     UnloadTest.cpp
   DEPS
     ${LIBGMOCK_LIBRARIES}
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_inodes
     eden_fs_store_context
     eden_fs_testharness_fake_backing_store_and_tree_builder
@@ -589,7 +595,7 @@ eden_add_test(eden_fs_inodes_test_inode_access_logging
     Folly::folly_exception_wrapper
     Folly::folly_executors_manual_executor
     Folly::folly_portability_gtest
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_inodes
     eden_fs_model
     eden_fs_testharness_fake_backing_store_and_tree_builder

@@ -8,14 +8,14 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 libz-sys = "1.1.33"
 
 [dev-dependencies]
 mononoke_macros = { version = "0.1.0", path = "../../common/mononoke_macros" }
 
 [build-dependencies]
-cc = "1.11.1"
+cc = "1.15.0"
 
 [lints]
 workspace = true

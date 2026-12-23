@@ -14,5 +14,5 @@ exclude = ["BUCK"]
 name = "grepomanifest"
 
 [dependencies]
-anyhow = "1.0.104"
-roxmltree = "0.21.2"
+anyhow = "1.0.105"
+roxmltree = "0.21.3"

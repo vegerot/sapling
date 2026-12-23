@@ -206,17 +206,19 @@ async fn test_unauthorized_bypass_file_hook_annotates_each_path(fb: FacebookInit
     let changesets = [default_changeset()];
     let res = justknobs::test_helpers::with_just_knobs_async(
         bypass_permission_groups_jk(true),
-        Box::pin(hook_manager.run_changesets_hooks_for_bookmark(
-            &ctx,
-            &changesets,
-            &bm,
-            Some(&bypass_pushvars()),
-            CrossRepoPushSource::NativeToThisRepo,
-            PushAuthoredBy::User,
-            HookExecutionPurpose::LandAttempt,
-            None,
-            LogOnlyRejections::Suppress,
-        )),
+        Box::pin(
+            hook_manager.run_changesets_hooks_for_bookmark::<Vec<HookOutcome>>(
+                &ctx,
+                &changesets,
+                &bm,
+                Some(&bypass_pushvars()),
+                CrossRepoPushSource::NativeToThisRepo,
+                PushAuthoredBy::User,
+                HookExecutionPurpose::LandAttempt,
+                None,
+                LogOnlyRejections::Suppress,
+            ),
+        ),
     )
     .await
     .unwrap();
@@ -500,17 +502,19 @@ impl BypassScenario {
         let changesets = [self.changeset];
         justknobs::test_helpers::with_just_knobs_async(
             bypass_permission_groups_jk(self.jk_use_client_identities),
-            Box::pin(hook_manager.run_changesets_hooks_for_bookmark(
-                &ctx,
-                &changesets,
-                &bm,
-                self.pushvars.as_ref(),
-                CrossRepoPushSource::NativeToThisRepo,
-                PushAuthoredBy::User,
-                HookExecutionPurpose::LandAttempt,
-                None,
-                LogOnlyRejections::Suppress,
-            )),
+            Box::pin(
+                hook_manager.run_changesets_hooks_for_bookmark::<Vec<HookOutcome>>(
+                    &ctx,
+                    &changesets,
+                    &bm,
+                    self.pushvars.as_ref(),
+                    CrossRepoPushSource::NativeToThisRepo,
+                    PushAuthoredBy::User,
+                    HookExecutionPurpose::LandAttempt,
+                    None,
+                    LogOnlyRejections::Suppress,
+                ),
+            ),
         )
         .await
         .unwrap()
@@ -984,17 +988,19 @@ async fn test_bypass_resolves_author_email_to_group_unixname(fb: FacebookInit) {
     let changesets = [changeset];
     let outcomes = justknobs::test_helpers::with_just_knobs_async(
         jk,
-        Box::pin(hook_manager.run_changesets_hooks_for_bookmark(
-            &ctx,
-            &changesets,
-            &bm,
-            None,
-            CrossRepoPushSource::NativeToThisRepo,
-            PushAuthoredBy::User,
-            HookExecutionPurpose::LandAttempt,
-            None,
-            LogOnlyRejections::Suppress,
-        )),
+        Box::pin(
+            hook_manager.run_changesets_hooks_for_bookmark::<Vec<HookOutcome>>(
+                &ctx,
+                &changesets,
+                &bm,
+                None,
+                CrossRepoPushSource::NativeToThisRepo,
+                PushAuthoredBy::User,
+                HookExecutionPurpose::LandAttempt,
+                None,
+                LogOnlyRejections::Suppress,
+            ),
+        ),
     )
     .await
     .unwrap();
@@ -1552,4 +1558,54 @@ async fn test_group_and_identities_check_author_and_pusher(fb: FacebookInit) {
         matches!(decision, BypassDecision::UnauthorizedIdentity { .. }),
         "expected UnauthorizedIdentity, got {decision:?}",
     );
+}
+
+/// A prerequisite's rejection stops the other hooks only if it stands: a
+/// bypass the pusher may use lets them run.
+#[mononoke::fbinit_test]
+async fn test_bypassed_prerequisite_rejection_does_not_stop_other_hooks(fb: FacebookInit) {
+    let ctx = CoreContext::test_mock(fb);
+    let prerequisite = |bypass_config: HookConfig| HookConfig {
+        prerequisite: true,
+        ..bypass_config
+    };
+    // (size hook config, its membership checker, whether its rejection stands)
+    let cases = [
+        (prerequisite(bypass_config_no_group()), None, false),
+        (
+            prerequisite(bypass_config_with_group()),
+            Some(AlwaysMember::new().into()),
+            false,
+        ),
+        (
+            prerequisite(bypass_config_with_group()),
+            Some(NeverMember::new().into()),
+            true,
+        ),
+    ];
+    for (size_config, checker, stands) in cases {
+        let description = format!(
+            "{:?} with checker {}",
+            size_config.bypasses,
+            checker.is_some()
+        );
+        let scenario = PrerequisiteScenario {
+            size_config,
+            size_checkers: checker.map(bypass_checkers).unwrap_or_default(),
+            too_big_message: "too big @bypass_hook",
+            ..Default::default()
+        };
+        let run = justknobs::test_helpers::with_just_knobs_async(
+            bypass_permission_groups_jk(true),
+            Box::pin(scenario.run(&ctx)),
+        )
+        .await;
+        if stands {
+            assert_eq!(run.rejected(), vec![("size", run.too_big)], "{description}");
+            assert_eq!(run.file_runs, 3, "{description}");
+        } else {
+            assert!(run.rejected().is_empty(), "{description}");
+            assert_eq!(run.file_runs, 6, "{description}");
+        }
+    }
 }

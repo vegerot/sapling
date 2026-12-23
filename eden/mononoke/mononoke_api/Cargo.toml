@@ -9,8 +9,9 @@ license = "GPLv2+"
 
 [dependencies]
 acl_regions = { version = "0.1.0", path = "../common/acl_regions" }
-anyhow = "1.0.104"
-arc-swap = { version = "1.9.4", features = ["weak"] }
+anyhow = "1.0.105"
+arc-swap = { version = "1.9.5", features = ["weak"] }
+artillery_http_ext = { version = "0.1.0", path = "../common/rust/artillery_http_ext" }
 async-trait = "0.1.92"
 basename_suffix_skeleton_manifest_v3 = { version = "0.1.0", path = "../derived_data/basename_suffix_skeleton_manifest_v3" }
 blame = { version = "0.1.0", path = "../derived_data/blame" }
@@ -29,10 +30,10 @@ borrowed = { version = "0.1.0", git = "https://github.com/facebookexperimental/r
 bounded_traversal = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 bulk_derivation = { version = "0.1.0", path = "../derived_data/bulk_derivation" }
 bundle_uri = { version = "0.1.0", path = "../git/bundle_uri" }
-bytes = { version = "1.12.1", features = ["serde"] }
+bytes = { version = "1.12.2", features = ["serde"] }
 changeset_info = { version = "0.1.0", path = "../derived_data/changeset_info" }
 changesets_creation = { version = "0.1.0", path = "../features/changesets_creation" }
-chrono = { version = "0.4.45", features = ["clock", "serde", "std"], default-features = false }
+chrono = { version = "0.4.46", features = ["clock", "serde", "std"], default-features = false }
 cloned = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 commit_cloud = { version = "0.1.0", path = "../features/commit_cloud" }
 commit_cloud_types = { version = "0.1.0", path = "../features/commit_cloud/types" }
@@ -49,7 +50,6 @@ derived_data = { version = "0.1.0", path = "../derived_data" }
 derived_data_manager = { version = "0.1.0", path = "../derived_data/manager" }
 diff = { version = "0.1.0", path = "../features/diff" }
 directory_branch_cluster_manifest = { version = "0.1.0", path = "../derived_data/directory_branch_cluster_manifest" }
-enabled_derived_data_types = { version = "0.1.0", path = "../repo_attributes/enabled_derived_data_types" }
 ephemeral_blobstore = { version = "0.1.0", path = "../blobstore/ephemeral_blobstore" }
 facet = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main", features = ["impl_never_type"] }
 filenodes = { version = "0.1.0", path = "../repo_attributes/filenodes" }
@@ -68,7 +68,7 @@ gix-hash = { version = "0.29.0", features = ["sha1"] }
 history_traversal = { version = "0.1.0", path = "../features/history_traversal" }
 hook_manager = { version = "0.1.0", path = "../repo_attributes/hook_manager/hook_manager" }
 hooks = { version = "0.1.0", path = "../features/hooks" }
-itertools = "0.15.0"
+itertools = "0.16.0"
 justknobs_ext = { version = "0.1.0", path = "../common/rust/justknobs_ext" }
 live_commit_sync_config = { version = "0.1.0", path = "../features/commit_rewriting/live_commit_sync_config" }
 manifest = { version = "0.1.0", path = "../manifest" }
@@ -113,7 +113,7 @@ sapling-xdiff = { version = "0.1.0", path = "../../scm/lib/xdiff" }
 scuba_ext = { version = "0.1.0", path = "../common/scuba_ext" }
 skeleton_manifest = { version = "0.1.0", path = "../derived_data/skeleton_manifest" }
 skeleton_manifest_v2 = { version = "0.1.0", path = "../derived_data/skeleton_manifest_v2" }
-smallvec = { version = "1.16.5", features = ["const_generics", "impl_bincode", "serde", "specialization", "union", "write"] }
+smallvec = { version = "1.16.7", features = ["const_generics", "impl_bincode", "serde", "specialization", "union", "write"] }
 sorted_vector_map = { version = "0.2.1", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 source_control = { version = "0.1.0", path = "../scs/if" }
 sql_commit_graph_storage = { version = "0.1.0", path = "../repo_attributes/commit_graph/sql_commit_graph_storage" }
@@ -123,8 +123,8 @@ streaming_clone = { version = "0.1.0", path = "../repo_client/streaming_clone" }
 strum = { version = "0.28.0", features = ["derive"] }
 synced_commit_mapping = { version = "0.1.0", path = "../features/commit_rewriting/synced_commit_mapping" }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 unbundle = { version = "0.1.0", path = "../repo_client/unbundle" }
 unodes = { version = "0.1.0", path = "../derived_data/unodes" }
 vec1 = { version = "1.12.1", features = ["serde"] }

@@ -7,6 +7,7 @@
 
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
@@ -47,6 +48,7 @@ use environment::MononokeEnvironment;
 use fbinit::FacebookInit;
 use megarepo_config::MegarepoConfigsArgs;
 use megarepo_config::MononokeMegarepoConfigsOptions;
+use permission_checker::AclFileReloader;
 use permission_checker::AclProvider;
 #[cfg(not(fbcode_build))]
 use permission_checker::DefaultAclProvider;
@@ -54,6 +56,8 @@ use permission_checker::InternalAclProvider;
 use rendezvous::RendezVousArgs;
 use repo_derivation_queues::DerivationQueueArgs;
 use repos::MononokeService;
+use sha2::Digest;
+use sha2::Sha256;
 use sql_ext::facebook::MysqlOptions;
 use sql_ext::facebook::PoolConfig;
 use sql_ext::facebook::ReadConnectionType;
@@ -64,6 +68,7 @@ use tokio::runtime::Runtime;
 use crate::app::MononokeApp;
 use crate::args::AclArgs;
 use crate::args::ConfigArgs;
+use crate::args::DebugSocketArgs;
 use crate::args::GFlagsArgs;
 use crate::args::JustKnobsArgs;
 use crate::args::MysqlArgs;
@@ -286,6 +291,7 @@ impl MononokeAppBuilder {
             let long_about = app.get_long_about().cloned();
 
             app = RuntimeArgs::augment_args_for_update(app);
+            app = DebugSocketArgs::augment_args_for_update(app);
             app = EnvironmentArgs::augment_args_for_update(app);
             for (_type_id, ext) in self.extensions.iter() {
                 app = ext.augment_args(app);
@@ -328,10 +334,11 @@ impl MononokeAppBuilder {
 
         let runtime_args = RuntimeArgs::from_arg_matches(&args)?;
         let runtime = create_runtime(&runtime_args)?;
+        let debug_socket_args = DebugSocketArgs::from_arg_matches(&args)?;
 
         let env_args = EnvironmentArgs::from_arg_matches(&args)?;
         let config_mode = env_args.config_args.mode();
-        let mut env = self.build_environment(&runtime, env_args)?;
+        let (mut env, reloaders) = self.build_environment(&runtime, env_args)?;
 
         for (_type_id, ext) in extension_args.iter() {
             ext.environment_hook(&mut env)?;
@@ -342,7 +349,7 @@ impl MononokeAppBuilder {
             "A repo filter can't be used on a sharded job: ShardManager decides its repos"
         );
 
-        MononokeApp::new(
+        let mut app = MononokeApp::new(
             self.fb,
             config_mode,
             self.default_service,
@@ -350,14 +357,26 @@ impl MononokeAppBuilder {
             runtime,
             env,
             extension_args.into_iter().collect(),
-        )
+        )?;
+        if let Some(path) = &debug_socket_args.debug_socket {
+            if let Some(acl_file) = reloaders.acl_file {
+                app.serve_acl_reload(acl_file)?;
+            }
+            app.serve_bookmarks_reload()?;
+            app.serve_redaction_reload()?;
+            if let Some(just_knobs) = reloaders.just_knobs {
+                app.serve_knobs_reload(just_knobs)?;
+            }
+            app.serve_debug_commands(path)?;
+        }
+        Ok(app)
     }
 
     fn build_environment(
         &self,
         runtime: &Runtime,
         env_args: EnvironmentArgs,
-    ) -> Result<MononokeEnvironment> {
+    ) -> Result<(MononokeEnvironment, Reloaders)> {
         let EnvironmentArgs {
             blobstore_args,
             config_args,
@@ -414,6 +433,9 @@ impl MononokeAppBuilder {
 
         let mysql_options =
             create_mysql_options(&mysql_args, create_mysql_pool_config(&mysql_args));
+        if mysql_args.disable_sql_telemetry {
+            sql_ext::disable_sql_telemetry();
+        }
 
         let blobstore_options = create_blobstore_options(
             &blobstore_args,
@@ -436,19 +458,20 @@ impl MononokeAppBuilder {
 
         let remote_diff_options = remote_diff_args.into();
 
-        let acl_provider = create_acl_provider(self.fb, &acl_args, runtime, self.lazy_acl_provider)
-            .context("Failed to create ACL provider")?;
+        let (acl_provider, acl_file) =
+            create_acl_provider(self.fb, &acl_args, runtime, self.lazy_acl_provider)
+                .context("Failed to create ACL provider")?;
 
         let commit_graph_options = commit_graph_args.into();
 
-        init_just_knobs_worker(
+        let just_knobs = init_just_knobs_worker(
             &just_knobs_args,
             &config_store,
             (),
             runtime.handle().clone(),
         )?;
 
-        Ok(MononokeEnvironment {
+        let env = MononokeEnvironment {
             fb: self.fb,
             scuba_sample_builder,
             warm_bookmarks_cache_scuba_sample_builder,
@@ -472,7 +495,33 @@ impl MononokeAppBuilder {
             derivation_queue_namespace: derivation_queue_args.derivation_queue_namespace,
             use_pipeline_zelos_config: derivation_queue_args.use_pipeline_zelos_config,
             redaction_disabled: disable_redaction,
-        })
+        };
+        Ok((
+            env,
+            Reloaders {
+                acl_file,
+                just_knobs,
+            },
+        ))
+    }
+}
+
+/// What can re-read the sources of the environment on request, for reloads.
+struct Reloaders {
+    /// The ACL file, when ACLs come from one.
+    acl_file: Option<AclFileReloader>,
+    /// The JustKnobs config, when knobs come from one.
+    just_knobs: Option<JustKnobsReloader>,
+}
+
+/// Re-reads the JustKnobs config now and applies it, returning the SHA-256 of
+/// the version applied: for a local configerator directory, its content.
+/// Blocks on file I/O.
+pub(crate) struct JustKnobsReloader(Box<dyn Fn() -> Result<String> + Send + Sync>);
+
+impl JustKnobsReloader {
+    pub(crate) fn reload(&self) -> Result<String> {
+        (self.0)()
     }
 }
 
@@ -616,12 +665,14 @@ fn create_blobstore_options(
     Ok(blobstore_options)
 }
 
+/// Starts updating the knobs as their config changes, when they come from a
+/// config, returning a reloader for it.
 fn init_just_knobs_worker(
     just_knobs_args: &JustKnobsArgs,
     config_store: &ConfigStore,
     logger: impl justknobs::cached_config::IntoLogger,
     handle: Handle,
-) -> Result<()> {
+) -> Result<Option<JustKnobsReloader>> {
     if !just_knobs_args.just_knob_overrides.is_empty() {
         let overrides = just_knobs_args
             .just_knob_overrides
@@ -633,35 +684,64 @@ fn init_just_knobs_worker(
             tracing::warn!("JustKnobs pinned by --just-knob: {:?}", overrides);
         }
     }
-    if let Some(just_knobs_config_path) = &just_knobs_args.just_knobs_config_path {
-        let config_handle =
-            config_store.get_config_handle(parse_config_spec_to_path(just_knobs_config_path)?)?;
-        justknobs::cached_config::init_just_knobs_worker(logger, config_handle, handle)
-    } else {
-        Ok(())
-    }
+    let Some(just_knobs_config_path) = &just_knobs_args.just_knobs_config_path else {
+        return Ok(None);
+    };
+    let config_handle =
+        config_store.get_config_handle(parse_config_spec_to_path(just_knobs_config_path)?)?;
+    justknobs::cached_config::init_just_knobs_worker(logger, config_handle.clone(), handle)?;
+    let store = config_store.clone();
+    Ok(Some(JustKnobsReloader(Box::new(move || {
+        // The store holds the knobs' handle, so the update never waits for a
+        // first handle to be registered.
+        store.force_update_configs();
+        // Applies the snapshot at once instead of waiting for the worker to.
+        // Every refresh installs a new snapshot, and holding `before` keeps
+        // its allocation from being reused, so the same snapshot on both
+        // sides means it is the one applied. Versions can repeat: a local
+        // file's version is its content.
+        loop {
+            let (before, _) = config_handle.get_with_version();
+            justknobs::cached_config::init_just_knobs(&(), &config_handle)?;
+            let (after, version) = config_handle.get_with_version();
+            if Arc::ptr_eq(&before, &after) {
+                let version = version.context("Knobs read from a config store have a version")?;
+                return Ok(hex::encode(Sha256::digest(version.version.as_bytes())));
+            }
+        }
+    }))))
 }
 
+/// The ACL provider, and a reloader for the ACL file when ACLs come from one.
 #[cfg(fbcode_build)]
 fn create_acl_provider(
     fb: FacebookInit,
     acl_args: &AclArgs,
     runtime: &Runtime,
     lazy_acl_provider: bool,
-) -> Result<Arc<dyn AclProvider>> {
+) -> Result<(Arc<dyn AclProvider>, Option<AclFileReloader>)> {
     if let Some(acl_file) = &acl_args.acl_file {
-        return InternalAclProvider::from_file(acl_file)
-            .with_context(|| format!("Failed to load ACLs from '{}'", acl_file.to_string_lossy()));
+        return acl_file_provider(acl_file);
     }
     let verifier = parse_access_checker_verifier(acl_args)?;
     if lazy_acl_provider {
-        return Ok(Arc::new(
-            permission_checker::AccessCheckerProvider::new_lazy(fb, verifier),
+        return Ok((
+            Arc::new(permission_checker::AccessCheckerProvider::new_lazy(
+                fb, verifier,
+            )),
+            None,
         ));
     }
-    runtime
+    let provider = runtime
         .block_on(permission_checker::AccessCheckerProvider::new(fb, verifier))
-        .context("Failed to create AccessCheckerProvider")
+        .context("Failed to create AccessCheckerProvider")?;
+    Ok((provider, None))
+}
+
+fn acl_file_provider(acl_file: &Path) -> Result<(Arc<dyn AclProvider>, Option<AclFileReloader>)> {
+    let (provider, reloader) = InternalAclProvider::from_file_with_reloader(acl_file)
+        .with_context(|| format!("Failed to load ACLs from '{}'", acl_file.to_string_lossy()))?;
+    Ok((provider, Some(reloader)))
 }
 
 #[cfg(fbcode_build)]
@@ -677,16 +757,17 @@ fn parse_access_checker_verifier(acl_args: &AclArgs) -> Result<infrasec_authoriz
     })
 }
 
+/// The ACL provider, and a reloader for the ACL file when ACLs come from one.
 #[cfg(not(fbcode_build))]
 fn create_acl_provider(
     fb: FacebookInit,
     acl_args: &AclArgs,
     _runtime: &Runtime,
     _lazy_acl_provider: bool,
-) -> Result<Arc<dyn AclProvider>> {
+) -> Result<(Arc<dyn AclProvider>, Option<AclFileReloader>)> {
     if let Some(acl_file) = &acl_args.acl_file {
-        return InternalAclProvider::from_file(acl_file)
-            .with_context(|| format!("Failed to load ACLs from '{}'", acl_file.to_string_lossy()));
+        return acl_file_provider(acl_file);
     }
-    DefaultAclProvider::new(fb).context("Failed to create DefaultAclProvider")
+    let provider = DefaultAclProvider::new(fb).context("Failed to create DefaultAclProvider")?;
+    Ok((provider, None))
 }

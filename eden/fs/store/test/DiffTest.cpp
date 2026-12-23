@@ -7,8 +7,10 @@
 
 #include "eden/fs/store/Diff.h"
 
+#include <folly/coro/Invoke.h>
+#include <folly/coro/Task.h>
 #include <folly/executors/ManualExecutor.h>
-#include <folly/test/TestUtils.h>
+#include <folly/testing/TestUtils.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -27,6 +29,7 @@
 #include "eden/fs/testharness/FakeBackingStore.h"
 #include "eden/fs/testharness/FakeTreeBuilder.h"
 #include "eden/fs/testharness/TestUtil.h"
+#include "eden/fs/utils/RootPathMatcher.h"
 
 using namespace facebook::eden;
 using namespace std::chrono_literals;
@@ -96,6 +99,26 @@ class DiffTest : public ::testing::Test {
         caseSensitive,
         store_,
         std::move(topLevelIgnores));
+  }
+
+  ScmStatus diffFiltered(
+      const RootId& from,
+      const RootId& to,
+      const RootPathMatcher& filter,
+      std::vector<std::string> include = {},
+      std::vector<std::string> exclude = {}) {
+    ScmStatusDiffCallback callback;
+    auto context = makeDiffContext(&callback, nullptr);
+    context->includedSuffixes = std::move(include);
+    context->excludedSuffixes = std::move(exclude);
+    auto task = folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+      co_await co_diffRoots(context.get(), from, to, filter.lookup({}));
+    });
+    folly::coro::co_withExecutor(&executor_, std::move(task))
+        .start()
+        .via(&executor_)
+        .getVia(&executor_);
+    return callback.extractStatus();
   }
 
   ImmediateFuture<ScmStatus> diffCommitsFuture(
@@ -1475,4 +1498,203 @@ TEST_F(DiffTest, restrictedOnOneSideSkipsDiff) {
   EXPECT_THAT(
       *result.entries(),
       UnorderedElementsAre(Pair("src/main.c", ScmFileStatus::MODIFIED)));
+}
+
+TEST_F(DiffTest, filteredDiffSelectsRootsAndMissingSides) {
+  FakeTreeBuilder builder1;
+  builder1.setFile("a/file.txt", "1");
+  builder1.setFile("outside.txt", "1");
+  builder1.setFile("x", "file");
+  builder1.finalize(backingStore_, /* setReady */ true);
+  backingStore_->putCommit("1", builder1)->setReady();
+
+  auto builder2 = builder1.clone();
+  builder2.replaceFile("a/file.txt", "2");
+  builder2.replaceFile("outside.txt", "2");
+  builder2.removeFile("x");
+  builder2.setFile("x/y.txt", "y");
+  builder2.finalize(backingStore_, /* setReady */ true);
+  backingStore_->putCommit("2", builder2)->setReady();
+
+  RootPathMatcher filter{
+      {RelativePath{"a"}, RelativePath{"x/y.txt"}, RelativePath{"absent"}},
+      {},
+      kPathMapDefaultCaseSensitive};
+  for (auto roots : {std::pair{"1", "2"}, std::pair{"2", "1"}}) {
+    auto result =
+        diffFiltered(RootId{roots.first}, RootId{roots.second}, filter);
+    EXPECT_THAT(*result.errors(), UnorderedElementsAre());
+    EXPECT_THAT(
+        *result.entries(),
+        UnorderedElementsAre(
+            Pair("a/file.txt", ScmFileStatus::MODIFIED),
+            Pair(
+                "x/y.txt",
+                roots.first[0] == '1' ? ScmFileStatus::ADDED
+                                      : ScmFileStatus::REMOVED)));
+  }
+}
+
+TEST_F(DiffTest, sparseRootsFilterFilesBeforeComparingBlobs) {
+  FakeTreeBuilder before;
+  // The selected names are sparse enough to use direct tree lookups.
+  for (int i = 0; i < 64; ++i) {
+    before.setFile("other" + std::to_string(i), "unrelated");
+  }
+  before.setFile("src/image.png", "old");
+  before.setFile("src/generated.cpp", "old generated");
+  before.setFile("x", "file");
+  before.finalize(backingStore_, true);
+  backingStore_->putCommit("1", before)->setReady();
+
+  auto after = before.clone();
+  after.replaceFile("src/image.png", "new");
+  after.replaceFile("src/generated.cpp", "new generated");
+  after.removeFile("x");
+  after.setFile("x/keep.cpp", "added");
+  after.setFile("x/drop.png", "filtered");
+  after.setFile("other.cpp", "outside roots");
+  after.finalize(backingStore_, true);
+  backingStore_->putCommit("2", after)->setReady();
+
+  RootPathMatcher filter{
+      {RelativePath{"src"}, RelativePath{"x"}, RelativePath{"missing"}},
+      {},
+      kPathMapDefaultCaseSensitive};
+  for (auto roots : {std::pair{"1", "2"}, std::pair{"2", "1"}}) {
+    auto result = diffFiltered(
+        RootId{roots.first},
+        RootId{roots.second},
+        filter,
+        {".cpp"},
+        {"src/generated.cpp"});
+    EXPECT_THAT(*result.errors(), UnorderedElementsAre());
+    EXPECT_THAT(
+        *result.entries(),
+        UnorderedElementsAre(Pair(
+            "x/keep.cpp",
+            roots.first[0] == '1' ? ScmFileStatus::ADDED
+                                  : ScmFileStatus::REMOVED)));
+    EXPECT_TRUE(backingStore_->getAuxDataLookups().empty());
+  }
+}
+
+TEST_F(DiffTest, revisionDiffQueuesOnlyWideSubtrees) {
+  class CancelBeforeChild : public ScmStatusDiffCallback {
+   public:
+    explicit CancelBeforeChild(folly::ManualExecutor& executor)
+        : executor{executor} {}
+
+    void modifiedPath(RelativePathPiece path, dtype_t type) override {
+      if (type == dtype_t::Dir) {
+        executor.add([this] { cancellation.requestCancellation(); });
+      } else {
+        ScmStatusDiffCallback::modifiedPath(path, type);
+      }
+    }
+
+    folly::ManualExecutor& executor;
+    folly::CancellationSource cancellation;
+  };
+
+  for (const auto count : {1, 2, 3}) {
+    SCOPED_TRACE(count);
+    const auto oldRoot = "old-" + std::to_string(count);
+    const auto newRoot = "new-" + std::to_string(count);
+    FakeTreeBuilder builder;
+    for (int i = 0; i < count; ++i) {
+      builder.setFile(
+          "dir" + std::to_string(i) + "/file", oldRoot + std::to_string(i));
+    }
+    builder.finalize(backingStore_, /* setReady */ true);
+    backingStore_->putCommit(oldRoot, builder)->setReady();
+    auto updated = builder.clone();
+    for (int i = 0; i < count; ++i) {
+      updated.replaceFile(
+          "dir" + std::to_string(i) + "/file", newRoot + std::to_string(i));
+    }
+    updated.finalize(backingStore_, /* setReady */ true);
+    backingStore_->putCommit(newRoot, updated)->setReady();
+
+    const auto treeId = [](FakeTreeBuilder& tree, int i) {
+      auto dir = "dir" + std::to_string(i);
+      return tree.getStoredTree(RelativePathPiece{dir})->get().getObjectId();
+    };
+    const auto& fetchContext = ObjectFetchContext::getNullContext();
+    const bool narrow = count == 1;
+    if (narrow) {
+      for (auto* tree : {&builder, &updated}) {
+        getVia(store_->getTree(treeId(*tree, 0), fetchContext));
+      }
+    }
+
+    CancelBeforeChild callback{executor_};
+    DiffContext context{
+        &callback,
+        callback.cancellation.getToken(),
+        fetchContext,
+        true,
+        kPathMapDefaultCaseSensitive,
+        store_,
+        nullptr};
+    context.revisionDiffWorkerCount = 2;
+    auto task = folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+      co_await co_diffRoots(&context, RootId{oldRoot}, RootId{newRoot});
+    });
+    folly::coro::co_withExecutor(&executor_, std::move(task))
+        .start()
+        .via(&executor_)
+        .getVia(&executor_);
+    // Drain the test cancellation turn even if the narrow walk completed
+    // inline.
+    executor_.drain();
+    EXPECT_TRUE(callback.cancellation.isCancellationRequested());
+    auto result = callback.extractStatus();
+    EXPECT_TRUE(result.errors()->empty());
+    if (narrow) {
+      EXPECT_THAT(
+          *result.entries(),
+          UnorderedElementsAre(Pair("dir0/file", ScmFileStatus::MODIFIED)));
+    } else {
+      // Cancellation skips the queued pair; a third child runs inline.
+      const auto inlineChildren = count == 3 ? 1 : 0;
+      EXPECT_EQ(inlineChildren, result.entries()->size());
+      size_t accesses = 0;
+      for (int i = 0; i < count; ++i) {
+        for (auto* tree : {&builder, &updated}) {
+          accesses += backingStore_->getAccessCount(treeId(*tree, i));
+        }
+      }
+      EXPECT_EQ(2 * inlineChildren, accesses);
+    }
+  }
+}
+
+TEST_F(DiffTest, filteredDiffPrunesExcludedRoots) {
+  FakeTreeBuilder builder1;
+  builder1.setFile("a/keep.txt", "keep1");
+  builder1.setFile("a/gen/out.txt", "gen1");
+  builder1.finalize(backingStore_, /* setReady */ true);
+  backingStore_->putCommit("1", builder1)->setReady();
+
+  auto builder2 = builder1.clone();
+  builder2.replaceFile("a/keep.txt", "keep2");
+  builder2.replaceFile("a/gen/out.txt", "gen2");
+  builder2.finalize(backingStore_, /* setReady */ true);
+  backingStore_->putCommit("2", builder2)->setReady();
+
+  RootPathMatcher filter{
+      {RelativePath{"a"}, RelativePath{"a/keep.txt"}, RelativePath{"a"}},
+      {RelativePath{"a/gen"}},
+      kPathMapDefaultCaseSensitive};
+  auto result = diffFiltered(RootId{"1"}, RootId{"2"}, filter);
+  EXPECT_THAT(*result.errors(), UnorderedElementsAre());
+  EXPECT_THAT(
+      *result.entries(),
+      UnorderedElementsAre(Pair("a/keep.txt", ScmFileStatus::MODIFIED)));
+  for (auto* builder : {&builder1, &builder2}) {
+    auto treeId =
+        builder->getStoredTree(RelativePathPiece{"a/gen"})->get().getObjectId();
+    EXPECT_EQ(0, backingStore_->getAccessCount(treeId));
+  }
 }

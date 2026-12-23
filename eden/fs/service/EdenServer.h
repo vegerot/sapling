@@ -282,8 +282,11 @@ class EdenServer : private TakeoverHandler {
    * A forced takeover cancels every Thrift request instead. All of them end
    * the open trace streams.
    */
-  folly::Future<TakeoverData> startTakeoverShutdown(bool force, bool onlyIfIdle)
-      override;
+  folly::Future<TakeoverData> startTakeoverShutdown(
+      bool force,
+      bool onlyIfIdle,
+      uint64_t capabilities) override;
+  void validateTakeoverCapabilities(uint64_t capabilities) override;
 
   /**
    * Record that EdenFS served a Thrift request that marks it as in use: a
@@ -310,13 +313,17 @@ class EdenServer : private TakeoverHandler {
   std::string getCheckoutStopReason(const AbsolutePath& mountPath);
 
   /**
-   * Mount and return an EdenMount.
+   * Mount and return an EdenMount. A quiet mount logs its progress and failure
+   * at DBG4: recovery retries a checkout whose outage it already reported that
+   * way.
    */
   [[nodiscard]] ImmediateFuture<std::shared_ptr<EdenMount>> mount(
       std::unique_ptr<CheckoutConfig> initialConfig,
       bool readOnly,
       OverlayChecker::ProgressCallback&& progressCallback = [](auto) {},
-      std::optional<TakeoverData::MountInfo>&& optionalTakeover = std::nullopt);
+      std::optional<TakeoverData::MountInfo>&& optionalTakeover = std::nullopt,
+      bool quiet = false,
+      ObjectFetchContext::RequestInfo requestInfo = {});
 
   /**
    * Unmount an EdenMount.
@@ -466,14 +473,16 @@ class EdenServer : private TakeoverHandler {
    * The part of startTakeoverShutdown() that commits to the restart, once an
    * unforced takeover has waited for the requests in flight.
    */
-  folly::Future<TakeoverData> startTakeoverShutdownNow(bool force);
+  folly::Future<TakeoverData> startTakeoverShutdownNow(
+      bool force,
+      uint64_t capabilities);
 
   /**
    * Wait up to core:takeover-request-grace for the Thrift requests in flight
    * to finish. Throws, after logging the requests, if some have not finished
    * by then or if any has already been running for longer than that.
    */
-  folly::coro::Task<void> co_waitForInFlightRequests();
+  folly::coro::movable_task<void> co_waitForInFlightRequests();
 
   /**
    * The executor for the work a diff of the working copy entails: loading
@@ -484,6 +493,14 @@ class EdenServer : private TakeoverHandler {
    */
   folly::Executor* getDiffWorkExecutor() const {
     return diffWorkExecutor_.get();
+  }
+
+  size_t getDiffWorkerCount() const {
+    return diffWorkerCount_;
+  }
+
+  size_t getThriftWorkerCount() const {
+    return thriftWorkerCount_;
   }
 
   const std::shared_ptr<ServerState>& getServerState() const {
@@ -747,11 +764,12 @@ class EdenServer : private TakeoverHandler {
 
   // Called when a mount has been unmounted and has stopped. fsChannelCompleted
   // is true when the mount's channel ran and then stopped, rather than the
-  // mount failing to start.
+  // mount failing to start. quiet is the mount's (see mount()).
   void mountFinished(
       EdenMount* mountPoint,
       std::optional<TakeoverData::MountInfo> takeover,
-      bool fsChannelCompleted = false);
+      bool fsChannelCompleted = false,
+      bool quiet = false);
 
   [[nodiscard]] folly::SemiFuture<folly::Unit> performNormalShutdown();
   void shutdownPrivhelper();
@@ -833,8 +851,10 @@ class EdenServer : private TakeoverHandler {
   bool isCheckoutFlapLimited(const AbsolutePath& mountPath) const;
 
   // Remounts a checkout loadCheckoutNotServed() returned. A failed attempt is
-  // retried by a later call, up to kMaxCheckoutRecoveryAttempts. Giving up is
-  // logged as an eden_mount_health_issue.
+  // retried by a later call. After kMaxCheckoutRecoveryAttempts failures, the
+  // outage is logged as an eden_mount_health_issue and recovery gives up,
+  // unless the error may clear by itself and mount:recovery-keeps-retrying is
+  // set; it then keeps retrying until a remount succeeds or fails otherwise.
   // Returns false if the checkout must not be tried now.
   bool startCheckoutRecovery(
       const AbsolutePath& mountPath,
@@ -847,13 +867,27 @@ class EdenServer : private TakeoverHandler {
     // not served it since it started.
     std::string stopReason;
     std::optional<std::chrono::steady_clock::time_point> stoppedAt;
+    // An earlier attempt already reported this outage.
+    bool reported{false};
   };
   // Returns nullopt if this checkout must not be tried now: an attempt is in
   // progress, or recovery gave up.
   std::optional<CheckoutRecoveryAttempt> beginCheckoutRecovery(
       const AbsolutePath& mountPath);
-  // Returns true if this attempt failed and recovery gives up on the checkout.
-  bool endCheckoutRecovery(const AbsolutePath& mountPath, bool success);
+  enum class CheckoutRecoveryOutcome {
+    Remounted,
+    Failed,
+    // Failed with an error that may clear by itself.
+    RetryableFailure,
+  };
+  struct CheckoutRecoveryResult {
+    // Log the outage as an eden_mount_health_issue.
+    bool report{false};
+    bool gaveUp{false};
+  };
+  CheckoutRecoveryResult endCheckoutRecovery(
+      const AbsolutePath& mountPath,
+      CheckoutRecoveryOutcome outcome);
   // Ends an attempt that never mounted; it does not count as a failure.
   void cancelCheckoutRecovery(const AbsolutePath& mountPath);
   // Forgets recovery state once the checkout is mounted some other way. While
@@ -1043,11 +1077,6 @@ class EdenServer : private TakeoverHandler {
   folly::EventBase* mainEventBase_;
 
   /**
-   * Main telemetry logger.
-   */
-  std::shared_ptr<StructuredLogger> structuredLogger_;
-
-  /**
    * Notifications telemetry logger.
    */
   std::shared_ptr<StructuredLogger> notificationsStructuredLogger_;
@@ -1126,6 +1155,10 @@ class EdenServer : private TakeoverHandler {
    */
   bool thriftUseSerialExecution_;
 
+  // Pool widths are fixed at creation, even if the config is reloaded.
+  size_t thriftWorkerCount_{0};
+  const size_t diffWorkerCount_;
+
   /**
    * Executor for the diff work of checkout and status; see
    * getDiffWorkExecutor().
@@ -1162,7 +1195,7 @@ class EdenServer : private TakeoverHandler {
   struct CheckoutRecoveryState {
     bool inFlight{false};
     uint32_t failedAttempts{0};
-    // Set after kMaxCheckoutRecoveryAttempts failures; no more attempts.
+    // Set once recovery gives up; no more attempts.
     bool gaveUp{false};
     // The checkout was mounted some other way while an attempt was in flight.
     bool resetRequested{false};
@@ -1176,6 +1209,7 @@ class EdenServer : private TakeoverHandler {
   };
   folly::Synchronized<folly::F14FastMap<AbsolutePath, CheckoutRecoveryState>>
       checkoutRecoveryStates_;
+  friend class CheckoutRecoveryTest;
   // Counts a stop that came soon after a recovery of this checkout.
   static void addCheckoutFlap(
       const AbsolutePath& mountPath,

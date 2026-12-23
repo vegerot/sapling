@@ -14,15 +14,15 @@ exclude = ["BUCK"]
 name = "webview_app"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 dirs = "7.0"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 base64 = { version = "0.23.1", features = ["alloc"] }
 open = "5.4.5"
 sapling-version = { version = "0.1.0", path = "../version" }
 tinyfiledialogs = "3.9.1"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 webview-sys = { version = "0.6.2", path = "../third-party/webview-sys" }

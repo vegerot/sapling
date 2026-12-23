@@ -24,8 +24,8 @@
 #include <folly/portability/Fcntl.h>
 #include <folly/synchronization/Baton.h>
 #include <folly/synchronization/SaturatingSemaphore.h>
-#include <folly/test/TestUtils.h>
 #include <folly/testing/TestUtil.h>
+#include <folly/testing/TestUtils.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <sys/socket.h>
@@ -48,8 +48,20 @@
 #include <linux/securebits.h>
 #include <sched.h>
 #include <sys/mount.h>
+#include <sys/personality.h>
 #include <sys/prctl.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#ifndef SYS_faccessat2
+#ifdef __NR_faccessat2
+#define SYS_faccessat2 __NR_faccessat2
+#elif defined(__x86_64__) || defined(__aarch64__)
+#define SYS_faccessat2 439
+#else
+#error "faccessat2 syscall number is required"
+#endif
+#endif
 #include "eden/fs/privhelper/priority/LinuxMemoryPriority.h"
 #include "eden/fs/utils/MountInfoTable.h"
 #include "eden/fs/utils/Statmount.h"
@@ -87,6 +99,31 @@ using testing::UnorderedElementsAre;
 
 #ifdef __linux__
 namespace {
+void runInRollbackTestChild(const std::function<void()>& test) {
+  const auto pid = fork();
+  if (pid < 0) {
+    FAIL() << folly::errnoStr(errno);
+  }
+  if (pid == 0) {
+    try {
+      test();
+    } catch (const std::exception& ex) {
+      ADD_FAILURE() << ex.what();
+    }
+    _exit(
+        ::testing::Test::HasFailure()
+            ? 1
+            : (::testing::Test::IsSkipped() ? 77 : 0));
+  }
+  int status;
+  ASSERT_EQ(pid, waitpid(pid, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    GTEST_SKIP() << "child cannot exercise the required kernel behavior";
+  }
+  EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
 void runInMountNamespace(
     const std::function<void()>& test,
     uid_t mappedUid = 0) {
@@ -142,9 +179,6 @@ void installPrivHelperRollbackMarker() {
 #endif
 
 TEST(PrivHelperOwnerTest, onlyRealRootCanChooseAnOwner) {
-  if (disablePrivHelperHardening()) {
-    GTEST_SKIP() << "requires hardening to be enabled";
-  }
   const auto user = resolvePrivHelperOwner(123, 456, 0, 0);
   EXPECT_EQ(123, user.uid);
   EXPECT_EQ(456, user.gid);
@@ -154,14 +188,123 @@ TEST(PrivHelperOwnerTest, onlyRealRootCanChooseAnOwner) {
 }
 
 #ifdef __linux__
-TEST(PrivHelperOwnerTest, rollbackRestoresTheCliOwner) {
+TEST(PrivHelperOwnerTest, rollbackPreservesTheRealOwner) {
   runInMountNamespace([] {
     installPrivHelperRollbackMarker();
-    const auto owner = resolvePrivHelperOwner(123, 456, 0, 0);
-    EXPECT_EQ(0, owner.uid);
-    EXPECT_EQ(0, owner.gid);
+    for (const auto& claimed :
+         {PrivHelperOwner{0, 0},
+          PrivHelperOwner{0, 456},
+          PrivHelperOwner{123, 0},
+          PrivHelperOwner{789, 987}}) {
+      SCOPED_TRACE(fmt::format("{}/{}", claimed.uid, claimed.gid));
+      const auto owner =
+          resolvePrivHelperOwner(123, 456, claimed.uid, claimed.gid);
+      EXPECT_EQ(123, owner.uid);
+      EXPECT_EQ(456, owner.gid);
+
+      const auto root = resolvePrivHelperOwner(0, 0, claimed.uid, claimed.gid);
+      EXPECT_EQ(claimed.uid, root.uid);
+      EXPECT_EQ(claimed.gid, root.gid);
+    }
   });
 }
+TEST(PrivHelperRollbackTest, uname26DoesNotDisableHardening) {
+  runInRollbackTestChild([] {
+    const auto original = personality(0xffffffffUL);
+    if (original == -1 &&
+        (errno == EPERM || errno == EACCES || errno == EINVAL ||
+         errno == ENOSYS)) {
+      GTEST_SKIP() << "personality query is unavailable";
+    }
+    ASSERT_NE(-1, original) << folly::errnoStr(errno);
+    const auto baseline = static_cast<unsigned long>(original) &
+        ~static_cast<unsigned long>(UNAME26);
+    const auto reset = personality(baseline);
+    if (reset == -1 &&
+        (errno == EPERM || errno == EACCES || errno == EINVAL ||
+         errno == ENOSYS)) {
+      GTEST_SKIP() << "personality changes are unavailable";
+    }
+    ASSERT_NE(-1, reset) << folly::errnoStr(errno);
+    if (disablePrivHelperHardening()) {
+      GTEST_SKIP() << "requires an enabled hardening baseline";
+    }
+
+    const auto changed = personality(baseline | UNAME26);
+    if (changed == -1 &&
+        (errno == EPERM || errno == EACCES || errno == EINVAL ||
+         errno == ENOSYS)) {
+      GTEST_SKIP() << "UNAME26 is unavailable";
+    }
+    ASSERT_NE(-1, changed) << folly::errnoStr(errno);
+    struct utsname info{};
+    ASSERT_EQ(0, uname(&info));
+    ASSERT_TRUE(StringPiece{info.release}.startsWith("2.6."));
+    EXPECT_FALSE(disablePrivHelperHardening());
+
+    ASSERT_NE(-1, personality(baseline));
+    EXPECT_FALSE(disablePrivHelperHardening());
+  });
+}
+class PrivHelperFilteredProbeTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(PrivHelperFilteredProbeTest, syscallErrorDoesNotSelectLegacyMode) {
+  const auto error = GetParam();
+  runInRollbackTestChild([error] {
+    if (disablePrivHelperHardening()) {
+      GTEST_SKIP() << "requires an enabled hardening baseline";
+    }
+    if (error == ENOSYS) {
+      const auto original = personality(0xffffffffUL);
+      if (original == -1 &&
+          (errno == EPERM || errno == EACCES || errno == EINVAL ||
+           errno == ENOSYS)) {
+        GTEST_SKIP() << "personality query is unavailable";
+      }
+      ASSERT_NE(-1, original) << folly::errnoStr(errno);
+      const auto changed =
+          personality(static_cast<unsigned long>(original) | UNAME26);
+      if (changed == -1 &&
+          (errno == EPERM || errno == EACCES || errno == EINVAL ||
+           errno == ENOSYS)) {
+        GTEST_SKIP() << "UNAME26 is unavailable";
+      }
+      ASSERT_NE(-1, changed) << folly::errnoStr(errno);
+    }
+
+    sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_faccessat2, 0, 1),
+        BPF_STMT(
+            BPF_RET | BPF_K, SECCOMP_RET_ERRNO | static_cast<uint32_t>(error)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    sock_fprog program{static_cast<unsigned short>(std::size(filter)), filter};
+    const auto nnp = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (nnp == -1 && (errno == EPERM || errno == EACCES || errno == EINVAL)) {
+      GTEST_SKIP() << "no_new_privs is unavailable";
+    }
+    ASSERT_EQ(0, nnp) << folly::errnoStr(errno);
+    const auto installed = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
+    if (installed == -1 &&
+        (errno == EPERM || errno == EACCES || errno == EINVAL ||
+         errno == ENOSYS)) {
+      GTEST_SKIP() << "seccomp filters are unavailable";
+    }
+    ASSERT_EQ(0, installed) << folly::errnoStr(errno);
+
+    const auto rc = syscall(SYS_faccessat2, -1, "", -1, 0);
+    const auto actualError = errno;
+    ASSERT_EQ(-1, rc);
+    ASSERT_EQ(error, actualError);
+    EXPECT_FALSE(disablePrivHelperHardening());
+  });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ProbeErrors,
+    PrivHelperFilteredProbeTest,
+    ::testing::Values(ENOSYS, EPERM, EACCES, EINVAL));
 #endif
 
 TEST(TccDisclaimKillswitch, presentWhenFileExists) {
@@ -1086,7 +1229,7 @@ TEST(PrivHelperMountFlagsTest, initialFuseMountHasAnExplicitNodevFlag) {
   });
 }
 
-TEST(PrivHelperRollbackTest, legacyFuseMountOmitsNodevAndForwardsTheType) {
+TEST(PrivHelperRollbackTest, legacyFuseMountKeepsNodevAndForwardsTheType) {
   if (access("/dev/fuse", R_OK | W_OK) != 0) {
     GTEST_SKIP() << "/dev/fuse is unavailable";
   }
@@ -1116,8 +1259,7 @@ TEST(PrivHelperRollbackTest, legacyFuseMountOmitsNodevAndForwardsTheType) {
       checkUnixError(statvfs(dir.path().c_str(), &flags));
       EXPECT_NE(0, flags.f_flag & ST_NOSUID);
       EXPECT_EQ(readOnly, (flags.f_flag & ST_RDONLY) != 0);
-      // FIXME: Rollback must not allow device nodes in caller-served mounts.
-      EXPECT_EQ(0, flags.f_flag & ST_NODEV);
+      EXPECT_NE(0, flags.f_flag & ST_NODEV);
       response = client.sendAndRecv(
           PrivHelperConn::serializeUnmountRequest(2, dir.path().string(), {}));
       PrivHelperConn::parseEmptyResponse(
@@ -3688,6 +3830,7 @@ class PrivHelperRestartTestServer : public PrivHelperServer {
     AbsolutePath binary;
     std::vector<std::string> argv;
     std::vector<std::pair<std::string, std::string>> env;
+    bool afterCleanup{false};
   };
 
   PrivHelperRestartTestServer() {
@@ -3696,7 +3839,8 @@ class PrivHelperRestartTestServer : public PrivHelperServer {
             const AbsolutePath& binary,
             const std::vector<std::string>& argv,
             const std::vector<std::pair<std::string, std::string>>& env) {
-          spawns.wlock()->push_back(Spawn{binary, argv, env});
+          spawns.wlock()->push_back(
+              Spawn{binary, argv, env, cleanupRan.load()});
           return spawnSucceeds.load();
         };
     now_ = [this] { return now.load(); };
@@ -3972,13 +4116,12 @@ class PrivHelperRestartRunTest : public ::testing::Test {
   std::unique_ptr<TemporaryFile> sentinel_;
 };
 
-TEST_F(PrivHelperRestartRunTest, crashRestartsAndLeavesTheMountsAlone) {
+TEST_F(PrivHelperRestartRunTest, crashUnmountsBeforeRestarting) {
   armTheServer();
   killTheDaemon();
 
-  EXPECT_EQ(1, server_.spawnCount());
-  // The new daemon detects and replaces the stale mounts itself.
-  EXPECT_FALSE(server_.cleanupRan.load());
+  ASSERT_EQ(1, server_.spawnCount());
+  EXPECT_TRUE(server_.spawns.rlock()->at(0).afterCleanup);
 }
 
 TEST_F(PrivHelperRestartRunTest, receiveErrorDoesNotRestart) {

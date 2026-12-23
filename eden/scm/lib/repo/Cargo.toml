@@ -14,7 +14,7 @@ exclude = ["BUCK"]
 name = "repo"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 fail = { version = "0.5.1", features = ["failpoints"] }
 fs-err = "3.3.2"
 parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde"] }
@@ -53,7 +53,7 @@ sapling-util = { version = "0.2.0", path = "../util" }
 sapling-win32-8dot3 = { version = "0.1.0", path = "../util/win32-8dot3" }
 sapling-workingcopy = { version = "0.1.0", path = "../workingcopy", optional = true }
 thiserror = "2.0.21"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

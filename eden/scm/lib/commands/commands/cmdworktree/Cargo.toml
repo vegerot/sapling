@@ -11,7 +11,7 @@ license = "GPL-2.0-only"
 exclude = ["BUCK"]
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 cmdutil = { version = "0.1.0", path = "../../cmdutil" }
 edenfs-core = { version = "0.1.0", path = "../../../../../fs/cli_rs/edenfs-core", optional = true }
 edenfs-remove = { version = "0.1.0", path = "../../../../../fs/cli_rs/edenfs-remove", optional = true }
@@ -40,9 +40,9 @@ sapling-util = { version = "0.2.0", path = "../../../util" }
 sapling-vfs = { version = "0.1.0", path = "../../../vfs" }
 sapling-workingcopy = { version = "0.1.0", path = "../../../workingcopy" }
 sapling-worktree-registry = { version = "0.1.0", path = "../../../worktree" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 slex = { version = "0.1.0", path = "../../../slex" }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [features]
 default = []

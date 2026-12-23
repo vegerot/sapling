@@ -27,6 +27,7 @@
 #include "eden/common/utils/FaultInjector.h"
 #include "eden/fs/config/EdenConfig.h"
 #include "eden/fs/config/ReloadableConfig.h"
+#include "eden/fs/model/EmbeddedMetadata.h"
 #include "eden/fs/model/TestOps.h"
 #include "eden/fs/store/BackingStoreLogger.h"
 #include "eden/fs/store/ObjectStore.h"
@@ -36,6 +37,7 @@
 #include "eden/fs/telemetry/EdenFsEventsLogger.h"
 #include "eden/fs/telemetry/EdenStats.h"
 #include "eden/fs/telemetry/ErrorLogger.h"
+#include "eden/fs/telemetry/ThrowTraceCapture.h"
 #include "eden/fs/telemetry/test/CapturingXplatLogger.h"
 #include "eden/fs/testharness/HgRepo.h"
 #include "eden/fs/testharness/TestConfigSource.h"
@@ -83,6 +85,21 @@ struct TestRepo {
     manifest1 = repo.getManifestForCommit(commit1);
   }
 };
+
+// The id of the same object as `id`, carrying a size.
+ObjectId withSize(const ObjectId& id, uint64_t size) {
+  const SlOidView slOid{id};
+  const auto node = slOid.node().getBytes();
+  std::string nodeAndPath{
+      reinterpret_cast<const char*>(node.data()), node.size()};
+  nodeAndPath += slOid.path().view();
+  EmbeddedMetadata metadata;
+  metadata.size = size;
+  return makeObjectId(
+      SlOid::TYPE_HG_ID_WITH_PATH,
+      metadata,
+      folly::ByteRange{folly::StringPiece{nodeAndPath}});
+}
 
 std::vector<PathComponent> getTreeNames(
     const std::shared_ptr<const Tree>& tree) {
@@ -295,6 +312,47 @@ TEST_F(SaplingBackingStoreNoFaultInjectorTest, getBlob) {
   }
 }
 
+TEST_F(
+    SaplingBackingStoreNoFaultInjectorTest,
+    anIdWithMetadataNamesTheSameObject) {
+  auto root = folly::coro::blockingWait(
+      folly::coro::timeout(
+          queuedBackingStore->co_getRootTree(
+              commit1, ObjectFetchContext::getNullContext()),
+          kTestTimeout));
+
+  for (auto& [name, entry] : *root.tree) {
+    const auto& plain = entry.getObjectId();
+    const auto id = withSize(plain, 4);
+    EXPECT_NE(plain, id);
+    EXPECT_EQ(
+        ObjectComparison::Identical,
+        queuedBackingStore->compareObjectsById(plain, id));
+    EXPECT_EQ(
+        SlOid{SlOidView{plain}.node()}.oid(),
+        queuedBackingStore->stripObjectId(id));
+
+    if (name == "foo.txt") {
+      auto [blob, origin] =
+          queuedBackingStore->getBlob(id, ObjectFetchContext::getNullContext())
+              .get(kTestTimeout);
+      EXPECT_EQ(blob->getContents().cloneAsValue().moveToFbString(), "foo\n");
+    } else if (name == "src") {
+      auto [tree, origin] = folly::coro::blockingWait(
+          folly::coro::timeout(
+              queuedBackingStore->co_getTree(
+                  id, ObjectFetchContext::getNullContext()),
+              kTestTimeout));
+      ASSERT_EQ(1, tree->size());
+      EXPECT_EQ("hello.txt"_pc, tree->begin()->first);
+      // The tree builds the paths of its entries from the path in its id.
+      EXPECT_EQ(
+          RelativePathPiece{"src/hello.txt"},
+          SlOidView{tree->begin()->second.getObjectId()}.path());
+    }
+  }
+}
+
 TEST_F(SaplingBackingStoreWithFaultInjectorTest, getBlob) {
   auto tree = folly::coro::blockingWait(
       folly::coro::timeout(
@@ -366,7 +424,7 @@ TEST_F(
       folly::coro::co_withExecutor(
           &pool,
           folly::coro::co_invoke(
-              [&]() -> folly::coro::Task<BackingStore::GetBlobResult> {
+              [&]() -> folly::coro::movable_task<BackingStore::GetBlobResult> {
                 co_return co_await queuedBackingStore->co_getBlobEnqueue(
                     *blobOid,
                     ObjectFetchContext::getNullContext(),
@@ -406,9 +464,8 @@ TEST_F(
     sameRequestsDifferentFetchCause) {
   auto treeId =
       SlOid{
-          queuedBackingStore
-              ->getManifestNode(ObjectId::fromHex(commit1.value()))
-              .value(),
+          queuedBackingStore->getManifestNode(
+              ObjectId::fromHex(commit1.value())),
           RelativePathPiece{}}
           .oid();
 
@@ -446,9 +503,8 @@ TEST_F(SaplingBackingStoreWithFaultInjectorIgnoreConfigTest, getTreeBatch) {
 
   auto tree1Id =
       SlOid{
-          queuedBackingStore
-              ->getManifestNode(ObjectId::fromHex(commit1.value()))
-              .value(),
+          queuedBackingStore->getManifestNode(
+              ObjectId::fromHex(commit1.value())),
           RelativePathPiece{}}
           .oid();
 
@@ -484,9 +540,8 @@ TEST_F(SaplingBackingStoreWithFaultInjectorTest, getTreeBatch) {
   faultInjector.injectBlock("SaplingBackingStore::getTreeBatch", ".*");
   auto tree1Id =
       SlOid{
-          queuedBackingStore
-              ->getManifestNode(ObjectId::fromHex(commit1.value()))
-              .value(),
+          queuedBackingStore->getManifestNode(
+              ObjectId::fromHex(commit1.value())),
           RelativePathPiece{}}
           .oid();
 
@@ -627,6 +682,15 @@ TEST(SaplingBackingStoreObjectId, round_trip_object_IDs) {
   }
 
   {
+    // Metadata an id carries is not part of its rendered form.
+    const auto with_metadata =
+        withSize(SlOid{testId, RelativePathPiece{"foo/bar/baz"}}.oid(), 42);
+    EXPECT_EQ(
+        "0123456789abcdef0123456789abcdef01234567:foo/bar/baz",
+        SaplingBackingStore::staticRenderObjectId(with_metadata));
+  }
+
+  {
     ObjectId id_only = SlOid{testId}.oid();
     EXPECT_EQ(
         "0123456789abcdef0123456789abcdef01234567",
@@ -691,7 +755,7 @@ CO_TEST_F(
   // shared_from_this(), so the caller doesn't need to manage lifetime.
   // This mirrors how the futures test calls getRootTree() directly.
   auto getRootTreeTask = folly::coro::co_invoke(
-      [&]() -> folly::coro::Task<BackingStore::GetRootTreeResult> {
+      [&]() -> folly::coro::movable_task<BackingStore::GetRootTreeResult> {
         co_return co_await queuedBackingStore->co_getRootTree(
             commit1, ObjectFetchContext::getNullContext());
       });
@@ -700,7 +764,7 @@ CO_TEST_F(
   // Verifies co_getRootTree's internal shared_from_this() keeps the
   // object alive, then unblocks so task 1 can complete.
   auto lifetimeCheckTask =
-      folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+      folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
         // Yield to let task 1 start and suspend at the fault injection point.
         // After this, task 1's co_checkAsync has registered as blocked.
         co_await folly::coro::co_reschedule_on_current_executor;
@@ -794,7 +858,7 @@ TEST_F(
       folly::coro::co_withExecutor(
           &pool,
           folly::coro::co_invoke(
-              [&]() -> folly::coro::Task<BackingStore::GetTreeResult> {
+              [&]() -> folly::coro::movable_task<BackingStore::GetTreeResult> {
                 co_return co_await queuedBackingStore->co_getTreeEnqueue(
                     treeOid, ObjectFetchContext::getNullContext());
               }))
@@ -855,8 +919,9 @@ struct SaplingBackingStoreErrorLoggingTest : SaplingBackingStoreTestBase {
 TEST_F(SaplingBackingStoreErrorLoggingTest, manifestResolutionFailureIsLogged) {
   auto bogusCommit =
       ObjectId::fromHex("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
-  auto result = queuedBackingStore->getManifestNode(bogusCommit);
-  EXPECT_FALSE(result.has_value());
+  EXPECT_THROW(
+      queuedBackingStore->getManifestNode(bogusCommit),
+      sapling::SaplingBackingStoreError);
 
   ASSERT_EQ(xplatLogger.events().size(), 1);
   const auto& strings = xplatLogger.events()[0].event.getStringMap();
@@ -966,6 +1031,30 @@ TEST_F(SaplingBackingStoreNoFaultInjectorTest, dropWithoutConsumingOwner) {
       }
     }
   }
+}
+
+TEST_F(
+    SaplingBackingStoreErrorLoggingTest,
+    manifestResolutionFailureIsNotLoggedWithAnotherErrorsStackTrace) {
+  setThrowTraceCaptureEnabled(true);
+  SCOPE_EXIT {
+    setThrowTraceCaptureEnabled(false);
+  };
+  try {
+    throw std::runtime_error("an earlier error on this thread");
+  } catch (const std::runtime_error&) {
+  }
+
+  auto bogusCommit =
+      ObjectId::fromHex("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+  EXPECT_THROW(
+      queuedBackingStore->getManifestNode(bogusCommit),
+      sapling::SaplingBackingStoreError);
+
+  ASSERT_EQ(xplatLogger.events().size(), 1);
+  const auto& strings = xplatLogger.events()[0].event.getStringMap();
+  EXPECT_EQ(strings.at("stack_trace").find("Stack trace:"), std::string::npos)
+      << strings.at("stack_trace");
 }
 
 TEST_F(

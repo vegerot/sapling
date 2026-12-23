@@ -10,7 +10,9 @@ mod bypass;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -19,6 +21,7 @@ use async_trait::async_trait;
 use bookmarks_types::BookmarkKey;
 use context::CoreContext;
 use fbinit::FacebookInit;
+use maplit::btreemap;
 use maplit::hashmap;
 use maplit::hashset;
 use metaconfig_types::BookmarkOrRegex;
@@ -33,6 +36,7 @@ use mononoke_macros::mononoke;
 use mononoke_types::BasicFileChange;
 use mononoke_types::BonsaiChangeset;
 use mononoke_types::BonsaiChangesetMut;
+use mononoke_types::ChangesetId;
 use mononoke_types::ContentId;
 use mononoke_types::DateTime;
 use mononoke_types::FileChange;
@@ -71,7 +75,9 @@ use crate::HookManager;
 use crate::HookOutcome;
 use crate::HookRejectionInfo;
 use crate::HookRepo;
+use crate::HookRunSummary;
 use crate::LogOnlyRejections;
+use crate::MAX_REJECTIONS_PER_HOOK;
 use crate::PushAuthoredBy;
 use crate::Pushvars;
 
@@ -312,6 +318,41 @@ fn is_symlink_matching_file_hook(is_symlink: bool) -> Box<dyn FileHook> {
     Box::new(IsSymLinkMatchingFileHook { is_symlink })
 }
 
+tokio::task_local! {
+    /// The file-hook runs that exist at once in the task it is set for.
+    static LIVE_RUNS: Arc<LiveRuns>;
+}
+
+#[derive(Default)]
+struct LiveRuns {
+    live: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+struct LiveRun(Arc<LiveRuns>);
+
+impl Drop for LiveRun {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Counts `run` in the current task's `LIVE_RUNS` from its creation until it
+/// is dropped.
+pub(crate) fn track_live_run<F: Future>(run: F) -> impl Future<Output = F::Output> {
+    let guard = LIVE_RUNS
+        .try_with(|runs| {
+            let live = runs.live.fetch_add(1, Ordering::SeqCst) + 1;
+            runs.peak.fetch_max(live, Ordering::SeqCst);
+            LiveRun(runs.clone())
+        })
+        .ok();
+    async move {
+        let _guard = guard;
+        run.await
+    }
+}
+
 async fn setup_hook_manager(
     fb: FacebookInit,
     bookmarks: HashMap<String, Vec<String>>,
@@ -390,7 +431,7 @@ async fn run_changeset_hooks(
 
     let changeset = default_changeset();
     let res = hook_manager
-        .run_changesets_hooks_for_bookmark(
+        .run_changesets_hooks_for_bookmark::<Vec<HookOutcome>>(
             &ctx,
             &[changeset],
             &BookmarkKey::new(bookmark_name).unwrap(),
@@ -429,7 +470,7 @@ async fn run_file_hooks(
         );
     }
     let res = hook_manager
-        .run_changesets_hooks_for_bookmark(
+        .run_changesets_hooks_for_bookmark::<Vec<HookOutcome>>(
             &ctx,
             &[cs],
             &BookmarkKey::new(bookmark_name).unwrap(),
@@ -514,7 +555,7 @@ async fn test_changeset_hook_receives_execution_purpose(fb: FacebookInit) {
     hook_manager.set_hooks_for_bookmark(bookmark.clone().into(), vec!["hook1".to_string()]);
 
     let outcomes = hook_manager
-        .run_changesets_hooks_for_bookmark(
+        .run_changesets_hooks_for_bookmark::<Vec<HookOutcome>>(
             &ctx,
             &[default_changeset()],
             &bookmark,
@@ -570,7 +611,7 @@ async fn test_log_only_rejection_reported_per_mode(fb: FacebookInit) {
     let bookmark = BookmarkKey::new("bm1").unwrap();
 
     let outcomes = hook_manager
-        .run_changesets_hooks_for_bookmark(
+        .run_changesets_hooks_for_bookmark::<Vec<HookOutcome>>(
             &ctx,
             std::slice::from_ref(&changeset),
             &bookmark,
@@ -589,7 +630,7 @@ async fn test_log_only_rejection_reported_per_mode(fb: FacebookInit) {
     );
 
     let outcomes = hook_manager
-        .run_changesets_hooks_for_bookmark(
+        .run_changesets_hooks_for_bookmark::<Vec<HookOutcome>>(
             &ctx,
             std::slice::from_ref(&changeset),
             &bookmark,
@@ -852,4 +893,380 @@ async fn test_file_hook_is_symlink(fb: FacebookInit) {
         },
     };
     run_file_hooks(ctx, "bm1", hooks, bookmarks, regexes, expected).await;
+}
+
+fn changeset_with_files(count: usize) -> BonsaiChangeset {
+    BonsaiChangesetMut {
+        author: "Jeremy Fitzhardinge <jsgf@fb.com>".to_string(),
+        author_date: DateTime::from_timestamp(1584887580, 0).expect("Getting timestamp"),
+        message: "This is a commit message".to_string(),
+        file_changes: (0..count)
+            .map(|i| {
+                (
+                    to_mpath(&format!("dir{}/file_{}", i % 100, i)),
+                    FileChange::tracked(ONES_CTID, FileType::Regular, 1, None, GitLfs::FullContent),
+                )
+            })
+            .collect(),
+        ..Default::default()
+    }
+    .freeze()
+    .expect("Created changeset")
+}
+
+#[mononoke::fbinit_test]
+async fn test_file_hook_runs_created_as_needed(fb: FacebookInit) {
+    let ctx = CoreContext::test_mock(fb);
+    let hook_names = ["hook1", "hook2", "hook3"];
+    let bookmarks = hashmap! {
+        "bm1".to_string() => hook_names.iter().map(|name| name.to_string()).collect(),
+    };
+    let mut hook_manager = setup_hook_manager(ctx.fb, bookmarks, hashmap! {}).await;
+    for name in hook_names {
+        hook_manager.register_file_hook(
+            name,
+            always_accepting_file_hook(),
+            Default::default(),
+            BypassCheckers::new(),
+        );
+    }
+    let concurrency = justknobs::get_as::<usize>(
+        "scm/mononoke:bookmark_movement_changeset_hooks_individual_concurency",
+        Some("zoo"),
+    );
+
+    let runs = Arc::new(LiveRuns::default());
+    let summary = LIVE_RUNS
+        .scope(
+            runs.clone(),
+            hook_manager.run_changesets_hooks_for_bookmark::<HookRunSummary>(
+                &ctx,
+                &[changeset_with_files(20_000)],
+                &BookmarkKey::new("bm1").unwrap(),
+                None,
+                CrossRepoPushSource::NativeToThisRepo,
+                PushAuthoredBy::User,
+                HookExecutionPurpose::LandAttempt,
+                None,
+                LogOnlyRejections::Suppress,
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        summary.accepted(),
+        &btreemap! {
+            "hook1".to_string() => 20_000,
+            "hook2".to_string() => 20_000,
+            "hook3".to_string() => 20_000,
+        }
+    );
+    assert!(summary.rejections().is_empty());
+    let peak = runs.peak.load(Ordering::SeqCst);
+    assert!(
+        peak <= concurrency,
+        "{peak} file-hook runs existed at once; the runner polls {concurrency}"
+    );
+}
+
+#[mononoke::fbinit_test]
+async fn test_summary_keeps_rejections_up_to_the_limit(fb: FacebookInit) {
+    let ctx = CoreContext::test_mock(fb);
+    let bookmarks = hashmap! {
+        "bm1".to_string() => vec!["rejects".to_string(), "accepts".to_string()],
+    };
+    let mut hook_manager = setup_hook_manager(ctx.fb, bookmarks, hashmap! {}).await;
+    hook_manager.register_file_hook(
+        "rejects",
+        always_rejecting_file_hook(),
+        Default::default(),
+        BypassCheckers::new(),
+    );
+    hook_manager.register_file_hook(
+        "accepts",
+        always_accepting_file_hook(),
+        Default::default(),
+        BypassCheckers::new(),
+    );
+    let files = MAX_REJECTIONS_PER_HOOK + 500;
+    let changeset = changeset_with_files(files as usize);
+    let cs_id = changeset.get_changeset_id();
+
+    let summary = hook_manager
+        .run_changesets_hooks_for_bookmark::<HookRunSummary>(
+            &ctx,
+            &[changeset],
+            &BookmarkKey::new("bm1").unwrap(),
+            None,
+            CrossRepoPushSource::NativeToThisRepo,
+            PushAuthoredBy::User,
+            HookExecutionPurpose::LandAttempt,
+            None,
+            LogOnlyRejections::Suppress,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        summary.accepted(),
+        &btreemap! {"accepts".to_string() => files}
+    );
+    assert_eq!(summary.rejection_count(), files);
+    assert_eq!(summary.rejections().len() as u64, MAX_REJECTIONS_PER_HOOK);
+    assert_eq!(
+        summary.omitted_rejections().collect::<Vec<_>>(),
+        vec![("rejects", 500)]
+    );
+
+    let rejections = summary.into_rejections();
+    assert_eq!(rejections.len() as u64, MAX_REJECTIONS_PER_HOOK + 1);
+    let note = rejections.last().unwrap();
+    assert_eq!(note.hook_name, "rejects");
+    assert_eq!(note.cs_id, cs_id);
+    assert_eq!(
+        note.reason.long_description,
+        "500 more rejections from this hook are not shown."
+    );
+}
+
+#[mononoke::fbinit_test]
+async fn test_hook_run_yields(fb: FacebookInit) {
+    let ctx = CoreContext::test_mock(fb);
+    let bookmarks = hashmap! {
+        "bm1".to_string() => vec!["hook1".to_string()],
+    };
+    let mut hook_manager = setup_hook_manager(ctx.fb, bookmarks, hashmap! {}).await;
+    hook_manager.register_file_hook(
+        "hook1",
+        always_accepting_file_hook(),
+        Default::default(),
+        BypassCheckers::new(),
+    );
+    let changesets = [changeset_with_files(50_000)];
+    let bookmark = BookmarkKey::new("bm1").unwrap();
+
+    // Each run finishes on its first poll. Another future in the same task
+    // only runs if the hook run returns `Pending` along the way.
+    let done = AtomicBool::new(false);
+    let ticks = AtomicUsize::new(0);
+    let run = async {
+        let summary = hook_manager
+            .run_changesets_hooks_for_bookmark::<HookRunSummary>(
+                &ctx,
+                &changesets,
+                &bookmark,
+                None,
+                CrossRepoPushSource::NativeToThisRepo,
+                PushAuthoredBy::User,
+                HookExecutionPurpose::LandAttempt,
+                None,
+                LogOnlyRejections::Suppress,
+            )
+            .await;
+        done.store(true, Ordering::SeqCst);
+        summary
+    };
+    let ticker = async {
+        while !done.load(Ordering::SeqCst) {
+            ticks.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+        }
+    };
+    let (summary, ()) = futures::join!(run, ticker);
+
+    assert_eq!(
+        summary.unwrap().accepted(),
+        &btreemap! {"hook1".to_string() => 50_000}
+    );
+    assert!(ticks.load(Ordering::SeqCst) > 0);
+}
+
+/// Rejects changesets whose message contains `text`.
+#[derive(Clone, Debug)]
+struct MessageRejectingChangesetHook {
+    text: &'static str,
+}
+
+#[async_trait]
+impl ChangesetHook for MessageRejectingChangesetHook {
+    async fn run<'this: 'cs, 'ctx: 'this, 'cs, 'repo: 'cs>(
+        &'this self,
+        _ctx: &'ctx CoreContext,
+        _repo: &'repo HookRepo,
+        _bookmark: &BookmarkKey,
+        changeset: &'cs BonsaiChangeset,
+        _cross_repo_push_source: CrossRepoPushSource,
+        _push_authored_by: PushAuthoredBy,
+        _maybe_pushvars: Option<&'cs Pushvars>,
+    ) -> Result<HookExecution, Error> {
+        Ok(if changeset.message().contains(self.text) {
+            default_rejection()
+        } else {
+            HookExecution::accepted()
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CountingFileHook {
+    runs: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl FileHook for CountingFileHook {
+    async fn run<'this: 'change, 'ctx: 'this, 'change, 'repo: 'change, 'path: 'change>(
+        &'this self,
+        _ctx: &'ctx CoreContext,
+        _repo: &'repo HookRepo,
+        _change: Option<&'change BasicFileChange>,
+        _path: &'path NonRootMPath,
+        _cross_repo_push_source: CrossRepoPushSource,
+        _push_authored_by: PushAuthoredBy,
+    ) -> Result<HookExecution, Error> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(HookExecution::accepted())
+    }
+}
+
+/// A "size" changeset hook, rejecting changesets whose message contains "too
+/// big", and a counting "files" file hook, run on a too-big changeset and a
+/// small one with three files each.
+struct PrerequisiteScenario {
+    size_config: HookConfig,
+    size_checkers: BypassCheckers,
+    too_big_message: &'static str,
+    log_only_rejections: LogOnlyRejections,
+}
+
+impl Default for PrerequisiteScenario {
+    fn default() -> Self {
+        Self {
+            size_config: HookConfig {
+                prerequisite: true,
+                ..Default::default()
+            },
+            size_checkers: BypassCheckers::new(),
+            too_big_message: "too big",
+            log_only_rejections: LogOnlyRejections::Suppress,
+        }
+    }
+}
+
+struct PrerequisiteRun {
+    outcomes: Vec<HookOutcome>,
+    too_big: ChangesetId,
+    file_runs: usize,
+}
+
+impl PrerequisiteRun {
+    /// The rejections, as (hook name, changeset).
+    fn rejected(&self) -> Vec<(&str, ChangesetId)> {
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.is_rejection())
+            .map(|outcome| (outcome.get_hook_name(), outcome.get_changeset_id()))
+            .collect()
+    }
+}
+
+impl PrerequisiteScenario {
+    async fn run(self, ctx: &CoreContext) -> PrerequisiteRun {
+        let bookmarks = hashmap! {
+            "bm1".to_string() => vec!["size".to_string(), "files".to_string()],
+        };
+        let mut hook_manager = setup_hook_manager(ctx.fb, bookmarks, hashmap! {}).await;
+        hook_manager.register_changeset_hook(
+            "size",
+            Box::new(MessageRejectingChangesetHook { text: "too big" }),
+            self.size_config,
+            self.size_checkers,
+        );
+        let files = CountingFileHook::default();
+        hook_manager.register_file_hook(
+            "files",
+            Box::new(files.clone()),
+            Default::default(),
+            BypassCheckers::new(),
+        );
+        let mut too_big = changeset_with_files(3).into_mut();
+        too_big.message = self.too_big_message.to_string();
+        let too_big = too_big.freeze().unwrap();
+        let too_big_id = too_big.get_changeset_id();
+
+        let outcomes = hook_manager
+            .run_changesets_hooks_for_bookmark::<Vec<HookOutcome>>(
+                ctx,
+                &[too_big, changeset_with_files(3)],
+                &BookmarkKey::new("bm1").unwrap(),
+                None,
+                CrossRepoPushSource::NativeToThisRepo,
+                PushAuthoredBy::User,
+                HookExecutionPurpose::LandAttempt,
+                None,
+                self.log_only_rejections,
+            )
+            .await
+            .unwrap();
+        PrerequisiteRun {
+            outcomes,
+            too_big: too_big_id,
+            file_runs: files.runs.load(Ordering::SeqCst),
+        }
+    }
+}
+
+#[mononoke::fbinit_test]
+async fn test_prerequisite_rejection_stops_other_hooks(fb: FacebookInit) {
+    let ctx = CoreContext::test_mock(fb);
+    let run = PrerequisiteScenario::default().run(&ctx).await;
+
+    assert_eq!(run.rejected(), vec![("size", run.too_big)]);
+    assert_eq!(
+        run.file_runs, 3,
+        "only the small changeset's files are checked"
+    );
+    assert!(
+        run.outcomes
+            .iter()
+            .filter(|outcome| outcome.get_hook_name() == "files")
+            .all(|outcome| outcome.get_changeset_id() != run.too_big)
+    );
+}
+
+#[mononoke::fbinit_test]
+async fn test_other_hooks_run_without_an_enforcing_prerequisite(fb: FacebookInit) {
+    let ctx = CoreContext::test_mock(fb);
+    let log_only_prerequisite = HookConfig {
+        prerequisite: true,
+        log_only: true,
+        ..Default::default()
+    };
+    // (size hook config, log-only mode, whether the size rejection is reported)
+    let cases = [
+        (HookConfig::default(), LogOnlyRejections::Suppress, true),
+        (
+            log_only_prerequisite.clone(),
+            LogOnlyRejections::Suppress,
+            false,
+        ),
+        (log_only_prerequisite, LogOnlyRejections::Report, true),
+    ];
+    for (size_config, log_only_rejections, reported) in cases {
+        let description = format!("{size_config:?} with {log_only_rejections:?}");
+        let run = PrerequisiteScenario {
+            size_config,
+            log_only_rejections,
+            ..Default::default()
+        }
+        .run(&ctx)
+        .await;
+        assert_eq!(run.file_runs, 6, "every file is checked: {description}");
+        let expected = if reported {
+            vec![("size", run.too_big)]
+        } else {
+            vec![]
+        };
+        assert_eq!(run.rejected(), expected, "{description}");
+    }
 }

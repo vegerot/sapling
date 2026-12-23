@@ -285,7 +285,8 @@ class SaplingBackingStore final
   static ObjectId staticParseObjectId(folly::StringPiece objectId);
   static std::string staticRenderObjectId(const ObjectId& objectId);
 
-  std::optional<Hash20> getManifestNode(const ObjectId& commitId);
+  // Throws the SaplingBackingStoreError Sapling returned.
+  Hash20 getManifestNode(const ObjectId& commitId);
 
   /**
    * calculates `metric` for `object` imports that are `stage`.
@@ -349,6 +350,9 @@ class SaplingBackingStore final
   FOLLY_GTEST_FRIEND_TEST(SaplingBackingStoreNoFaultInjectorTest, getTree);
   FOLLY_GTEST_FRIEND_TEST(SaplingBackingStoreWithFaultInjectorTest, getTree);
   FOLLY_GTEST_FRIEND_TEST(SaplingBackingStoreNoFaultInjectorTest, getBlob);
+  FOLLY_GTEST_FRIEND_TEST(
+      SaplingBackingStoreNoFaultInjectorTest,
+      anIdWithMetadataNamesTheSameObject);
   FOLLY_GTEST_FRIEND_TEST(SaplingBackingStoreWithFaultInjectorTest, getBlob);
   FOLLY_GTEST_FRIEND_TEST(
       SaplingBackingStoreNoFaultInjectorTest,
@@ -537,7 +541,7 @@ class SaplingBackingStore final
       const ObjectId& id,
       const ObjectFetchContextPtr& context) override;
 
-  folly::coro::Task<GetBlobResult> co_getBlob(
+  folly::coro::movable_task<GetBlobResult> co_getBlob(
       const ObjectId& id,
       const ObjectFetchContextPtr& context) override;
 

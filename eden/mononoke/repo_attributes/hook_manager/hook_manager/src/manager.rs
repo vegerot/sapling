@@ -31,6 +31,7 @@ use futures::stream::StreamExt;
 use futures::stream::TryStreamExt;
 use futures::stream::futures_unordered::FuturesUnordered;
 use futures::try_join;
+use futures_ext::FbStreamExt;
 use metaconfig_types::BookmarkOrRegex;
 use metaconfig_types::BookmarkRuleMatcher;
 use metaconfig_types::HookConfig;
@@ -57,6 +58,7 @@ use crate::CrossRepoPushSource;
 use crate::FileHook;
 use crate::HookExecutionPurpose;
 use crate::HookOutcome;
+use crate::HookOutcomeSink;
 use crate::HookRepo;
 use crate::LogOnlyRejections;
 use crate::PushAuthoredBy;
@@ -405,7 +407,10 @@ impl HookManager {
         Ok(outcomes)
     }
 
-    pub async fn run_changesets_hooks_for_bookmark(
+    /// Runs the hooks for `bookmark` on `changesets`, adding each outcome to
+    /// an `S` as its run finishes. Push paths use `HookRunSummary`, whose size
+    /// does not depend on the number of files.
+    pub async fn run_changesets_hooks_for_bookmark<S: HookOutcomeSink>(
         &self,
         ctx: &CoreContext,
         changesets: &[BonsaiChangeset],
@@ -419,7 +424,7 @@ impl HookManager {
         // caller's real identities for audit logging. `None` for real pushes.
         run_as_original_identities: Option<&MononokeIdentitySet>,
         log_only_rejections: LogOnlyRejections,
-    ) -> Result<Vec<HookOutcome>, Error> {
+    ) -> Result<S, Error> {
         debug!("Running hooks for bookmark {:?}", bookmark);
 
         let hooks = self.hooks_for_bookmark(bookmark);
@@ -531,28 +536,6 @@ impl HookManager {
             })
             .collect();
 
-        let (batched, individual) = hooks_with_changesets
-            .into_iter()
-            .map(|(hook_name, hook, changesets, bypass_by_cs)| {
-                cloned!(mut scuba);
-                scuba.add("hook", hook_name.to_string());
-                hook.get_futures_for_changeset_or_file_hooks(
-                    ctx,
-                    &self.repo,
-                    bookmark,
-                    hook_name,
-                    changesets,
-                    scuba,
-                    cross_repo_push_source,
-                    push_authored_by,
-                    purpose,
-                    maybe_pushvars,
-                    log_only_rejections.suppresses(hook.get_config().log_only),
-                    bypass_by_cs,
-                )
-            })
-            .partition::<Vec<_>, _>(HooksOutcome::is_batched);
-
         let individual_concurrency = justknobs::get_as::<usize>(
             "scm/mononoke:bookmark_movement_changeset_hooks_individual_concurency",
             Some(&self.repo_name),
@@ -562,31 +545,134 @@ impl HookManager {
             Some(&self.repo_name),
         );
 
-        // Avoid mixing fast and slow futures by joining two streams:
-        // * One that runs fast futures that operate on a single changeset or file.
-        //   Such futures should be lightweight enough that we can run 100 of them concurrently
-        // * One that runs slow futures that process multiple changesets at once.
-        //   Such futures may take longer waiting for IO, so we only run 10 of them concurrently
-        let individual_fut =
-            futures::stream::iter(individual.into_iter().flat_map(HooksOutcome::into_inner))
-                .boxed()
-                .buffer_unordered(individual_concurrency)
-                .try_collect::<Vec<_>>();
-        let batched_fut =
-            futures::stream::iter(batched.into_iter().flat_map(HooksOutcome::into_inner))
-                .boxed()
-                .buffer_unordered(batched_concurrency)
-                .try_collect::<Vec<_>>();
+        // Prerequisite hooks run first. The other hooks skip each changeset a
+        // prerequisite rejected: it cannot land, whatever they find.
+        let (prerequisites, others): (Vec<_>, Vec<_>) = hooks_with_changesets
+            .into_iter()
+            .partition(|(_, hook, _, _)| hook.get_config().prerequisite);
+        let mut outcomes = PrerequisiteSink {
+            outcomes: S::default(),
+            enforcing_prerequisites: prerequisites
+                .iter()
+                .filter(|(_, hook, _, _)| !hook.get_config().log_only)
+                .map(|(hook_name, _, _, _)| *hook_name)
+                .collect(),
+            stopped: HashMap::new(),
+        };
+        for hooks in [prerequisites, others] {
+            let (batched, individual) = hooks
+                .into_iter()
+                .map(|(hook_name, hook, changesets, bypass_by_cs)| {
+                    cloned!(mut scuba);
+                    scuba.add("hook", hook_name.to_string());
+                    let changesets = changesets
+                        .into_iter()
+                        .filter(|cs| match outcomes.stopped.get(&cs.get_changeset_id()) {
+                            Some(prerequisite) => {
+                                log_failed_prerequisite(&scuba, hook, cs, prerequisite);
+                                false
+                            }
+                            None => true,
+                        })
+                        .collect();
+                    hook.get_futures_for_changeset_or_file_hooks(
+                        ctx,
+                        &self.repo,
+                        bookmark,
+                        hook_name,
+                        changesets,
+                        scuba,
+                        cross_repo_push_source,
+                        push_authored_by,
+                        purpose,
+                        maybe_pushvars,
+                        log_only_rejections.suppresses(hook.get_config().log_only),
+                        bypass_by_cs,
+                    )
+                })
+                .partition::<Vec<_>, _>(HooksOutcome::is_batched);
 
-        let (individual_res, batched_res) = futures::try_join!(individual_fut, batched_fut)?;
-        let outcomes: Vec<HookOutcome> = individual_res.into_iter().chain(batched_res).collect();
-        Ok(outcomes)
+            // Avoid mixing fast and slow futures by joining two streams:
+            // * One that runs fast futures that operate on a single changeset or file.
+            //   Such futures should be lightweight enough that we can run 100 of them concurrently
+            // * One that runs slow futures that process multiple changesets at once.
+            //   Such futures may take longer waiting for IO, so we only run 10 of them concurrently
+            // Runs that finish on their first poll never return `Pending`, so both
+            // streams yield periodically to let other tasks on this thread run.
+            let individual =
+                futures::stream::iter(individual.into_iter().flat_map(HooksOutcome::into_inner))
+                    .boxed()
+                    .buffer_unordered(individual_concurrency)
+                    .yield_periodically();
+            let batched =
+                futures::stream::iter(batched.into_iter().flat_map(HooksOutcome::into_inner))
+                    .boxed()
+                    .buffer_unordered(batched_concurrency)
+                    .yield_periodically();
+
+            outcomes = futures::stream::select(individual, batched)
+                .try_fold(outcomes, |mut outcomes, outcome| async move {
+                    outcomes.add(outcome);
+                    Ok(outcomes)
+                })
+                .await?;
+        }
+        Ok(outcomes.outcomes)
     }
 }
 
+/// Passes outcomes on to `outcomes`, noting each changeset an enforcing
+/// prerequisite hook rejected.
+struct PrerequisiteSink<'a, S> {
+    outcomes: S,
+    /// The prerequisite hooks that are not log-only.
+    enforcing_prerequisites: HashSet<&'a str>,
+    /// The changesets an enforcing prerequisite rejected, with the first
+    /// prerequisite that did.
+    stopped: HashMap<ChangesetId, String>,
+}
+
+impl<S: HookOutcomeSink> PrerequisiteSink<'_, S> {
+    fn add(&mut self, outcome: HookOutcome) {
+        if outcome.is_rejection()
+            && self
+                .enforcing_prerequisites
+                .contains(outcome.get_hook_name())
+        {
+            self.stopped
+                .entry(outcome.get_changeset_id())
+                .or_insert_with(|| outcome.get_hook_name().to_string());
+        }
+        self.outcomes.add(outcome);
+    }
+}
+
+/// Logs that a hook, named in `scuba`, skipped `cs` because the prerequisite
+/// hook `prerequisite` rejected it.
+fn log_failed_prerequisite(
+    scuba: &MononokeScubaSampleBuilder,
+    hook: &Hook,
+    cs: &BonsaiChangeset,
+    prerequisite: &str,
+) {
+    cloned!(mut scuba);
+    scuba.add("type", hook.scuba_type());
+    scuba.add("changeset_id", cs.get_changeset_id().to_string());
+    scuba.add("hash", cs.get_changeset_id().to_string());
+    scuba.add("author", cs.author().to_string());
+    scuba.add("failed_prerequisite", prerequisite.to_string());
+    scuba.add("outcome", "skipped");
+    scuba.log();
+}
+
+/// Runs of one hook, each created only when the runner pulls it, so the
+/// runner holds no more runs than it polls at once.
+pub type HookRuns<'a> =
+    Box<dyn Iterator<Item = BoxFuture<'a, Result<HookOutcome, Error>>> + Send + 'a>;
+
 pub enum HooksOutcome<'a> {
-    Individual(Vec<BoxFuture<'a, Result<HookOutcome, Error>>>),
-    Batched(Vec<BoxFuture<'a, Result<HookOutcome, Error>>>),
+    Individual(HookRuns<'a>),
+    Batched(HookRuns<'a>),
 }
 
 impl<'a> HooksOutcome<'a> {
@@ -596,7 +682,7 @@ impl<'a> HooksOutcome<'a> {
             Self::Batched(_) => true,
         }
     }
-    fn into_inner(self) -> Vec<BoxFuture<'a, Result<HookOutcome, Error>>> {
+    fn into_inner(self) -> HookRuns<'a> {
         match self {
             Self::Individual(x) => x,
             Self::Batched(x) => x,
@@ -645,7 +731,7 @@ impl<'a> HookInstance<'a> {
                 // For files, the instance is specific to a changeset, so batching on changesets
                 // doesn't make much sense
                 // This should never be called
-                HooksOutcome::Individual(Vec::new())
+                HooksOutcome::Individual(Box::new(std::iter::empty()))
             }
             Self::Changeset(hook) => hook.run_hook_on_many_changesets(
                 ctx,
@@ -849,45 +935,41 @@ impl Hook {
                     log_only,
                     bypass_by_cs,
                 ),
-            Self::File(hook, _, _) => HooksOutcome::Individual(
-                changesets
-                    .iter()
-                    .flat_map(|cs| {
-                        cloned!(mut scuba);
-                        // One changeset's decision is reused across all of its
-                        // per-path file-hook rows.
-                        let bypass = bypass_by_cs
-                            .get(&cs.get_changeset_id())
-                            .cloned()
-                            .unwrap_or_default();
-                        cs.simplified_file_changes()
-                            .map(move |(path, change)| {
-                                HookInstance::File(&**hook, path, change)
-                                    .run_hook(
-                                        ctx,
-                                        repo,
-                                        bookmark,
-                                        hook_name,
-                                        scuba.clone(),
-                                        cs,
-                                        cross_repo_push_source,
-                                        push_authored_by,
-                                        purpose,
-                                        None,
-                                        maybe_pushvars,
-                                        log_only,
-                                        bypass.clone(),
-                                    )
-                                    .boxed()
-                            })
-                            .collect::<Vec<_>>()
+            Self::File(hook, _, _) => {
+                HooksOutcome::Individual(Box::new(changesets.into_iter().flat_map(move |cs| {
+                    // One changeset's decision is reused across all of its
+                    // per-path file-hook rows.
+                    let bypass = bypass_by_cs
+                        .get(&cs.get_changeset_id())
+                        .cloned()
+                        .unwrap_or_default();
+                    let scuba = scuba.clone();
+                    cs.simplified_file_changes().map(move |(path, change)| {
+                        let run = HookInstance::File(&**hook, path, change).run_hook(
+                            ctx,
+                            repo,
+                            bookmark,
+                            hook_name,
+                            scuba.clone(),
+                            cs,
+                            cross_repo_push_source,
+                            push_authored_by,
+                            purpose,
+                            None,
+                            maybe_pushvars,
+                            log_only,
+                            bypass.clone(),
+                        );
+                        #[cfg(test)]
+                        let run = crate::tests::track_live_run(run);
+                        run.boxed()
                     })
-                    .collect(),
-            ),
+                })))
+            }
             Self::Bookmark(..) =>
             /* Not a changeset or file hook */
             {
-                HooksOutcome::Individual(Vec::new())
+                HooksOutcome::Individual(Box::new(std::iter::empty()))
             }
         }
     }

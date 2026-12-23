@@ -14,7 +14,7 @@ exclude = ["BUCK"]
 name = "metalog"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 hex = { version = "0.4.3", features = ["alloc"] }
 parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde"] }
 sapling-hgtime = { version = "0.1.0", path = "../hgtime" }
@@ -24,12 +24,12 @@ sapling-minibytes = { version = "0.2.0", path = "../minibytes" }
 sapling-refencode = { version = "0.1.0", path = "../refencode" }
 sapling-types = { version = "0.1.0", path = "../types" }
 sapling-zstore = { version = "0.1.0", path = "../zstore" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 quickcheck = "1.1"
-rand_chacha = "0.10"
+rand_chacha = "0.10.1"
 rand_core = { version = "0.10.1", default-features = false }
 tempfile = "3.27.0"

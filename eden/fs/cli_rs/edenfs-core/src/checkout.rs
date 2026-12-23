@@ -87,6 +87,8 @@ enum RepositoryType {
     Recas,
     #[strum(serialize = "hg")]
     Hg,
+    #[strum(serialize = "cas")]
+    Cas,
     #[strum(serialize = "filteredhg")]
     FilteredHg,
 }
@@ -139,7 +141,8 @@ pub enum PrefetchProfilesResult {
 
 #[derive(Deserialize, Serialize, Debug)]
 struct Repository {
-    path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
 
     #[serde(rename = "type", deserialize_with = "deserialize_repo_type")]
     repo_type: RepositoryType,
@@ -171,6 +174,19 @@ struct Repository {
 
     #[serde(rename = "off-mount-repo-dir", default)]
     off_mount_repo_dir: bool,
+}
+
+fn deserialize_repository<'de, D>(deserializer: D) -> Result<Repository, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut repository = Repository::deserialize(deserializer)?;
+    if repository.repo_type == RepositoryType::Cas {
+        repository.path = None;
+    } else if repository.path.is_none() {
+        return Err(serde::de::Error::missing_field("path"));
+    }
+    Ok(repository)
 }
 
 fn deserialize_repo_type<'de, D>(deserializer: D) -> Result<RepositoryType, D::Error>
@@ -284,6 +300,7 @@ where
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct CheckoutConfig {
+    #[serde(deserialize_with = "deserialize_repository")]
     repository: Repository,
 
     #[serde(
@@ -301,6 +318,19 @@ pub struct CheckoutConfig {
     redirection_targets: BTreeMap<PathBuf, PathBuf>,
 
     profiles: Option<PrefetchProfiles>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cas: Option<CasConfig>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct CasConfig {
+    #[serde(rename = "manifest-digest", default)]
+    manifest_digest: String,
+    #[serde(rename = "use-case", default)]
+    use_case: String,
+    #[serde(rename = "manifest-type", default)]
+    manifest_type: String,
 }
 
 // Initialize it to empty map to ensure backward compatibility
@@ -411,8 +441,8 @@ impl CheckoutConfig {
             Ok(&profiles.active)
         } else {
             Err(EdenFsError::Other(anyhow!(
-                "Cannot get active prefetch profiles for {}",
-                self.repository.path.display()
+                "Cannot get active prefetch profiles for repository {:?}",
+                self.repository.path
             )))
         }
     }
@@ -477,8 +507,8 @@ impl CheckoutConfig {
     pub fn save_config(&mut self, state_dir: PathBuf) -> Result<()> {
         let toml_out = &toml::to_string(&self).with_context(|| {
             anyhow!(
-                "could not toml-ize checkout config for repo '{}'",
-                self.repository.path.display()
+                "could not toml-ize checkout config in '{}'",
+                state_dir.display()
             )
         })?;
         let config_path = state_dir.join(MOUNT_CONFIG);
@@ -687,6 +717,8 @@ impl EdenFsCheckout {
                 decoded_hash,
                 Some(Vec::from(&component_buf[filter_offset..])),
             ))
+        } else if checkout_config.repository.repo_type == RepositoryType::Cas {
+            Ok((format!("cas:{}", Self::encode_hex(component_buf)), None))
         } else {
             // The entire buffer corresponds to the hash. There is no filter id present.
             let decoded_hash = std::str::from_utf8(component_buf).from_err()?.to_string();
@@ -788,8 +820,10 @@ impl EdenFsCheckout {
             state: Some(thrift_mount.state),
             configured: false,
             backing_repo: match thrift_mount.backingRepoPath {
-                Some(path_string) => Some(path_from_bytes(&path_string)?),
-                None => None,
+                Some(path_string) if !path_string.is_empty() => {
+                    Some(path_from_bytes(&path_string)?)
+                }
+                _ => None,
             },
             fs_channel_type: thrift_mount.fsChannelType,
             fuse_transport: thrift_mount.fuseTransport,
@@ -807,7 +841,7 @@ impl EdenFsCheckout {
             data_dir,
             state: None,
             configured: true,
-            backing_repo: Some(config.repository.path.clone()),
+            backing_repo: config.repository.path.clone(),
             fs_channel_type: None,
             fuse_transport: None,
             nfs_transport: None,
@@ -819,7 +853,7 @@ impl EdenFsCheckout {
 
     fn update_with_config(&mut self, config: CheckoutConfig) {
         if self.backing_repo.is_none() {
-            self.backing_repo = Some(config.repository.path.clone());
+            self.backing_repo = config.repository.path.clone();
         }
         self.configured = true;
     }
@@ -965,9 +999,10 @@ pub async fn get_mounts(instance: &EdenFsInstance) -> Result<BTreeMap<PathBuf, E
 
 #[cfg(windows)]
 #[derive(Deserialize)]
-struct WindowsEdenConfigInner {
+pub(crate) struct WindowsEdenConfigInner {
     root: PathBuf,
     client: PathBuf,
+    pub(crate) socket: Option<PathBuf>,
 }
 
 #[cfg(windows)]
@@ -977,19 +1012,21 @@ struct WindowsEdenConfig {
     config: WindowsEdenConfigInner,
 }
 
+#[cfg(windows)]
+pub(crate) fn read_dot_eden_config(root: &Path) -> Result<WindowsEdenConfigInner> {
+    let config = std::fs::read_to_string(root.join(".eden").join("config")).from_err()?;
+    Ok(toml::from_str::<WindowsEdenConfig>(&config)
+        .from_err()?
+        .config)
+}
+
 /// The client directory a mount's `.eden` metadata names: the `.eden/client` link on
 /// Unix, the `client` key of `.eden/config` on Windows. `None` when the metadata is
 /// absent or unreadable.
 pub fn dot_eden_client_dir(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let config = std::fs::read_to_string(path.join(".eden").join("config")).ok()?;
-        Some(
-            toml::from_str::<WindowsEdenConfig>(&config)
-                .ok()?
-                .config
-                .client,
-        )
+        Some(read_dot_eden_config(path).ok()?.client)
     }
     #[cfg(not(windows))]
     {
@@ -1006,11 +1043,9 @@ fn get_checkout_root_state(path: &Path) -> Result<(Option<PathBuf>, Option<PathB
     let mut curr_dir = Some(path);
     while let Some(candidate_dir) = curr_dir {
         if candidate_dir.join(".eden").exists() {
-            let config_file = candidate_dir.join(".eden").join("config");
-            let config = std::fs::read_to_string(config_file).from_err()?;
-            let config = toml::from_str::<WindowsEdenConfig>(&config).from_err()?;
-            checkout_root = Some(config.config.root);
-            checkout_state_dir = Some(config.config.client);
+            let config = read_dot_eden_config(candidate_dir)?;
+            checkout_root = Some(config.root);
+            checkout_state_dir = Some(config.client);
             break;
         } else {
             curr_dir = candidate_dir.parent();
@@ -1098,6 +1133,7 @@ mod tests {
     use crate::checkout::MOUNT_CONFIG;
     use crate::checkout::REPO_SOURCE;
     use crate::checkout::RedirectionType;
+    use crate::checkout::RepositoryType;
     use crate::checkout::load_configured_checkout_configs;
     use crate::redirect::Redirection;
     use crate::redirect::RedirectionState;
@@ -1186,6 +1222,40 @@ mod tests {
                 Err(_) => Ok(()),
             }
         }
+    }
+
+    #[test]
+    fn cas_repository_path_is_absent_and_stays_absent() {
+        for path in ["", "path = \"\"\n"] {
+            let text = format!("[repository]\ntype = \"cas\"\n{path}[redirections]\n");
+            let config: CheckoutConfig = toml::from_str(&text).unwrap();
+            assert!(config.repository.path.is_none());
+            let saved = toml::to_string(&config).unwrap();
+            let saved: toml::Value = toml::from_str(&saved).unwrap();
+            assert!(saved["repository"].get("path").is_none());
+            let checkout = EdenFsCheckout::from_config(
+                PathBuf::from("mount"),
+                PathBuf::from("client"),
+                config,
+            );
+            assert!(checkout.backing_repo().is_none());
+        }
+    }
+
+    #[test]
+    fn other_repositories_still_require_path() {
+        let text = "[repository]\ntype = \"hg\"\n[redirections]\n";
+        assert!(toml::from_str::<CheckoutConfig>(text).is_err());
+    }
+
+    #[test]
+    fn empty_daemon_backing_path_is_absent() {
+        let info = MountInfo {
+            backingRepoPath: Some(Vec::new()),
+            ..Default::default()
+        };
+        let checkout = EdenFsCheckout::from_mount_info(PathBuf::from("mount"), info).unwrap();
+        assert!(checkout.backing_repo().is_none());
     }
 
     #[test]
@@ -1439,5 +1509,54 @@ mod tests {
             matches!(error, EdenFsError::Other(_)),
             "invalid config should be surfaced to the caller"
         );
+    }
+
+    #[test]
+    fn test_cas_snapshot_renders_binary_root_metadata() {
+        let dir = create_test_checkout_config().unwrap();
+        let text = DEFAULT_CHECKOUT_CONFIG.replace("type = \"hg\"", "type = \"cas\"");
+        std::fs::write(dir.path().join(MOUNT_CONFIG), text).unwrap();
+        let config = CheckoutConfig::parse_config(dir.path()).unwrap();
+        let checkout =
+            EdenFsCheckout::from_config(dir.path().join("mount"), dir.path().to_path_buf(), config);
+        let bytes = b"\x60\x09\x08\xff\x00\x00\x00\x00\x00\x00\x00d:digest:/dir".to_vec();
+        let (root, filter) = checkout.parse_snapshot_component(&bytes).unwrap();
+        assert_eq!(root, "cas:600908ff00000000000000643a6469676573743a2f646972");
+        assert!(filter.is_none());
+    }
+
+    #[test]
+    fn test_cas_configuration_round_trip() {
+        let text = r#"
+[repository]
+type = "cas"
+[redirections]
+[cas]
+manifest-digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:20427"
+use-case = "caf-testing"
+manifest-type = "caf"
+"#;
+        let config: CheckoutConfig = toml::from_str(text).unwrap();
+        assert_eq!(config.repository.repo_type, RepositoryType::Cas);
+        let saved = toml::to_string(&config).unwrap();
+        let reread: CheckoutConfig = toml::from_str(&saved).unwrap();
+        assert!(reread.repository.path.is_none());
+        let cas = reread.cas.as_ref().unwrap();
+        assert_eq!(
+            cas.manifest_digest,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:20427"
+        );
+        assert_eq!(cas.use_case, "caf-testing");
+        assert_eq!(cas.manifest_type, "caf");
+        let checkout =
+            EdenFsCheckout::from_config(PathBuf::from("mount"), PathBuf::from("client"), reread);
+        assert!(checkout.backing_repo.is_none());
+    }
+
+    #[test]
+    fn test_cas_configuration_does_not_infer_manifest_type() {
+        let text = format!("{DEFAULT_CHECKOUT_CONFIG}\n[cas]\nuse-case = \"caf-testing\"\n");
+        let config: CheckoutConfig = toml::from_str(&text).unwrap();
+        assert!(config.cas.unwrap().manifest_type.is_empty());
     }
 }

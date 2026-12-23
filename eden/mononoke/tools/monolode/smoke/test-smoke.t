@@ -25,6 +25,12 @@ Create the local deployment and a Mercurial repo:
   $ monolode create-repo gitrepo --git
   created repo gitrepo (id 2)
 
+A git repo for gitimport, created before the git server starts: the
+server reads a repo's symrefs once, when it loads the repo.
+
+  $ monolode create-repo imported --git
+  created repo imported (id 3)
+
 Start the SLAPI and SCS servers:
 
   $ monolode start slapi
@@ -32,6 +38,14 @@ Start the SLAPI and SCS servers:
 
   $ monolode start scs
   scs server is up at * (pid *) (glob)
+
+A RepoSpec change reaches the running servers before `config set --wait`
+returns:
+
+  $ monolode config set -R repo repo_config.pushrebase.rewritedates=false --wait
+  set repo_config.pushrebase.rewritedates in the RepoSpec for repo
+  slapi: reloaded config
+  scs: reloaded config
 
 Derive everything: catches derived-data preset drift.
 
@@ -116,10 +130,60 @@ history:
   B
   A
 
+gitimport fills the second git repo from a local git repo; the running git
+server serves the imported refs at once:
+
+  $ git init -q -b main origin
+  $ echo one > origin/file
+  $ git -C origin add file
+  $ git -C origin -c user.name=smoke -c user.email=smoke@example.com commit -q -m "first import"
+  $ monolode gitimport -R imported --generate-bookmarks "$PWD/origin" full-repo 2>&1 | grep -o 'Ref: "refs/heads/main"'
+  Ref: "refs/heads/main"
+  $ monolode clone imported importclone 2>/dev/null
+  $ git -C importclone log --format=%s
+  first import
+
+gitexport writes a path's history from the Mercurial repo, up to the derived
+commit B, as a git bundle:
+
+  $ monolode gitexport -R repo -i f8c75e41a0c4d29281df765f39de47bca1dcadfdc55ada4ccc2f6df567201658 -p B -o "$PWD/exported.bundle" --log-level WARN
+  $ git -c transfer.bundleURI=false clone -q exported.bundle exported
+  $ git -C exported log --format=%s
+  B
+
 LFS and the land service start on request:
 
   $ monolode start lfs
   lfs server is up at * (pid *) (glob)
+  $ monolode debug reload config
+  slapi: reloaded config
+  scs: reloaded config
+  git: reloaded config
+  lfs: reloaded config
+
+While its killswitch is on, the LFS server applies no config changes, and a
+reload says so:
+
+  $ monolode knobs set scm/mononoke:lfs_server_disable_config_reconcile true --wait
+  set scm/mononoke:lfs_server_disable_config_reconcile (bools)
+  slapi: reloaded knobs
+  scs: reloaded knobs
+  git: reloaded knobs
+  lfs: reloaded knobs
+  $ monolode debug reload config
+  Error: lfs: config: Repo config reloading is switched off by scm/mononoke:lfs_server_disable_config_reconcile
+  [1]
+  $ monolode knobs set scm/mononoke:lfs_server_disable_config_reconcile false --wait
+  set scm/mononoke:lfs_server_disable_config_reconcile (bools)
+  slapi: reloaded knobs
+  scs: reloaded knobs
+  git: reloaded knobs
+  lfs: reloaded knobs
+  $ monolode debug reload config
+  slapi: reloaded config
+  scs: reloaded config
+  git: reloaded config
+  lfs: reloaded config
 
   $ monolode start land_service
   land_service server is up at * (pid *) (glob)

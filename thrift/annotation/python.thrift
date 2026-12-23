@@ -55,9 +55,16 @@ struct Name {
   1: string name;
 }
 
-/// An annotation that applies a Python adapter to typedef or field, or directly on struct.
-/// This completely replaces the underlying type of a thrift for a custom implementation and
-/// uses the specified adapter to convert to and from the underlying Thrift type during (de)serialization.
+/// Replaces the Python type of a Thrift typedef, field, or struct with a custom type.
+///
+/// DANGER: Adapted fields offer a backdoor that allows the *appearance* of mutability
+/// for immutable thrift-python types. In-place edits can appear in Python,
+/// but subsequently serialization will write the original field value.
+/// To update a field, create a new struct with `obj(field=new_value)`.
+///
+/// Mutable thrift-python serialization includes in-place edits to adapted field values.
+/// To persist edits to a value produced by a list element or map value adapter,
+/// assign the edited value back to the container.
 ///
 /// Example 1:
 ///

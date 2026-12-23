@@ -28,9 +28,11 @@ use slex::WorkScope;
 use slex::WorkShape;
 use types::RepoPath;
 use types::RepoPathBuf;
+use types::errors::PermissionDenied;
 
 use crate::bfs;
 use crate::link::Durable;
+use crate::link::DurableEntry;
 use crate::link::Ephemeral;
 use crate::link::Leaf;
 use crate::link::Link;
@@ -220,11 +222,14 @@ pub struct DfsCursor<'a> {
 
 /// The return type of the [`Cursor::step()`] function.
 /// [`Step::Success`] means that the [`Cursor`] has advanced and is now visiting another [`Link`].
+/// [`Step::Denied`] means that the [`Cursor`] moved past a directory the user can't read without
+/// visiting its contents; stepping again continues after it.
 /// [`Step::End`] means there are no other [`Link`]s to visit.
 /// [`Step::Err`] is returned when a failure is encountered.
 #[derive(Debug)]
 pub enum Step {
     Success,
+    Denied(PermissionDenied),
     End,
     Err(Error),
 }
@@ -385,6 +390,7 @@ impl<'a> DfsCursor<'a> {
                         dirs += 1;
                     }
                 }
+                Step::Denied(_) => {}
                 Step::End | Step::Err(_) => break,
             }
         }
@@ -430,12 +436,8 @@ impl<'a> DfsCursor<'a> {
                             self.state = State::Next;
                         }
                         Durable(durable_entry) => {
-                            if let Some(err) = durable_entry.permission_denied_error() {
-                                tracing::debug!(path = %self.path, hgid = %durable_entry.hgid, "skipping permission-denied tree in DfsCursor");
-                                let mut err = err.clone();
-                                err.path = self.path.clone();
-                                self.store.record_permission_denied(err);
-                                self.state = State::Pop;
+                            if let Some(denied) = self.move_past_denied(durable_entry) {
+                                return Step::Denied(denied);
                             } else if let Some(missing) = scouting
                                 .as_deref_mut()
                                 .filter(|_| !durable_entry.links_initialized())
@@ -446,6 +448,10 @@ impl<'a> DfsCursor<'a> {
                             } else {
                                 match durable_entry.materialize_links(self.store, &self.path) {
                                     Err(err) => {
+                                        // The entry caches a denied fetch.
+                                        if let Some(denied) = self.move_past_denied(durable_entry) {
+                                            return Step::Denied(denied);
+                                        }
                                         self.state = State::Done;
                                         return Step::Err(err);
                                     }
@@ -501,6 +507,15 @@ impl<'a> DfsCursor<'a> {
                 State::Done => return Step::End,
             }
         }
+    }
+
+    /// If `entry`, the directory at `self.path`, is permission-denied, moves past it without
+    /// visiting its contents and returns the denial.
+    fn move_past_denied(&mut self, entry: &DurableEntry) -> Option<PermissionDenied> {
+        let mut denied = entry.permission_denied_error()?.clone();
+        denied.path = self.path.clone();
+        self.state = State::Pop;
+        Some(denied)
     }
 
     /// Whether to visit `link`, found at `self.path`.
@@ -654,6 +669,10 @@ fn run_dfs_walk(
                     }
                     Ephemeral(_) | Durable(_) => entered += 1,
                 }
+            }
+            Step::Denied(denied) => {
+                tracing::debug!(path = %denied.path, hgid = %denied.hgid, "skipping permission-denied tree in depth-first walk");
+                store.record_permission_denied(denied);
             }
             Step::End => {
                 scope.send_result(files);
@@ -1116,6 +1135,76 @@ mod tests {
         let mut partial = tree.files_dfs(AlwaysMatcher::new(), None);
         assert!(partial.next().is_some());
         drop(partial);
+    }
+
+    #[test]
+    fn test_dfs_iter_skips_directory_a_prefetch_marked_denied() {
+        let store = Arc::new(TestStore::new());
+        let paths = [("a/f", "10"), ("b/f", "20"), ("c/g", "30")];
+        let mut tree = make_tree_manifest(store.clone(), &paths);
+        let hgid = Manifest::persist(&mut tree, PersistOpts { parents: &[] }).unwrap();
+        let b = get_hgid(&tree, repo_path("b"));
+        store.deny_tree(b);
+        let tree = TreeManifest::durable(store.clone(), hgid);
+
+        // With one worker, the batch prefetch marks `b` denied before the walk reaches it.
+        let files = dfs_iter_with_workers(
+            tree.store.clone(),
+            &tree.root,
+            Arc::new(AlwaysMatcher::new()),
+            None,
+            1,
+        )
+        .into_iter()
+        .map(|file| file.map(|file| file.path.to_string()))
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+        assert_eq!(files, ["a/f", "c/g"]);
+        let b_fetches = store
+            .fetches()
+            .into_iter()
+            .flatten()
+            .filter(|key| key.hgid == b);
+        assert_eq!(
+            b_fetches.count(),
+            1,
+            "only the batch prefetch should fetch b"
+        );
+    }
+
+    #[test]
+    fn test_dfs_cursor_permission_denied_directory() {
+        let store = Arc::new(TestStore::new());
+        let paths = [("a/f", "10"), ("b/f", "20"), ("c/g", "30")];
+        let mut tree = make_tree_manifest(store.clone(), &paths);
+        let hgid = Manifest::persist(&mut tree, PersistOpts { parents: &[] }).unwrap();
+        store.deny_tree(get_hgid(&tree, repo_path("b")));
+        let tree = TreeManifest::durable(store, hgid);
+
+        let matcher: DynMatcher = Arc::new(AlwaysMatcher::new());
+        let mut cursor = positioned(&tree.store, &tree.root, &matcher, None).unwrap();
+        let mut files = Vec::new();
+        let end = loop {
+            match cursor.step() {
+                Step::Success => {
+                    if let Leaf(_) = cursor.link().as_ref() {
+                        files.push(cursor.path().to_string());
+                    }
+                }
+                // The walk skips a directory the cursor reports denied.
+                Step::Denied(_) => {}
+                step => break step,
+            }
+        };
+
+        // The walk's cursor loads `b` itself and the fetch is denied. The cursor reports `b`
+        // denied like a directory a batch prefetch already marked, so the walk skips it and goes
+        // on to `c/g`.
+        assert_eq!(files, ["a/f", "c/g"]);
+        assert!(
+            matches!(end, Step::End),
+            "the walk should skip b, got {end:?}"
+        );
     }
 
     #[test]

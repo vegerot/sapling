@@ -14,12 +14,12 @@ exclude = ["BUCK"]
 name = "eagerepo"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 blob = { version = "0.1.0", path = "../blob" }
 fail = { version = "0.5.1", features = ["failpoints"] }
 futures = { version = "0.3.34", features = ["async-await", "std"], default-features = false }
-http = "1.5.0"
+http = "1.6.0"
 manifest-augmented-tree = { version = "0.1.0", path = "../manifest-augmented-tree" }
 parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde"] }
 sapling-dag = { version = "0.2.0", path = "../dag" }
@@ -43,8 +43,8 @@ sapling-win32-8dot3 = { version = "0.1.0", path = "../util/win32-8dot3" }
 sapling-zstore = { version = "0.1.0", path = "../zstore" }
 sha1 = "0.11.0"
 thiserror = "2.0.21"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }

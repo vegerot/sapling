@@ -8,15 +8,15 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-stream = "0.3"
 async-trait = "0.1.92"
 bonsai_git_mapping = { version = "0.1.0", path = "../../../repo_attributes/bonsai_git_mapping" }
 bonsai_tag_mapping = { version = "0.1.0", path = "../../../repo_attributes/bonsai_tag_mapping" }
 bookmarks = { version = "0.1.0", path = "../../../repo_attributes/bookmarks" }
 bookmarks_movement = { version = "0.1.0", path = "../../../repo_attributes/bookmarks/bookmarks_movement" }
-bytes = { version = "1.12.1", features = ["serde"] }
-clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }
+bytes = { version = "1.12.2", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
 cloned = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 cmdlib_caching = { version = "0.1.0", path = "../../../cmdlib/caching" }
 connection_security_checker = { version = "0.1.0", path = "../../../common/connection_security_checker" }
@@ -39,7 +39,7 @@ gix-transport = "0.63.0"
 gotham = "0.8.1"
 gotham_derive = "0.8.1"
 gotham_ext = { version = "0.1.0", path = "../../../common/gotham_ext" }
-http = "1.5.0"
+http = "1.6.0"
 http-body-util = "0.1.5"
 import_direct = { version = "0.1.0", path = "../../../git/import_direct" }
 import_tools = { version = "0.1.0", path = "../../../git/import_tools" }
@@ -58,7 +58,7 @@ ods_counters = { version = "0.1.0", path = "../../../common/ods_counters" }
 packetline = { version = "0.1.0", path = "../../../git/packetline" }
 packfile = { version = "0.1.0", path = "../../../git/packfile" }
 permission_checker = { version = "0.1.0", path = "../../../common/permission_checker" }
-pin-project = "1.1.13"
+pin-project = "1.2.0"
 protocol = { version = "0.1.0", path = "../../../git/protocol" }
 rate_limiting = { version = "0.1.0", path = "../../../common/rate_limiting" }
 repo_authorization = { version = "0.1.0", path = "../../../repo_authorization" }
@@ -66,14 +66,14 @@ repo_blobstore = { version = "0.1.0", path = "../../../repo_attributes/repo_blob
 repo_identity = { version = "0.1.0", path = "../../../repo_attributes/repo_identity" }
 repo_permission_checker = { version = "0.1.0", path = "../../../repo_attributes/repo_permission_checker" }
 repo_update_logger = { version = "0.1.0", path = "../../../features/repo_update_logger" }
-rustc-hash = "2.1.3"
+rustc-hash = "2.1.5"
 sapling-clientinfo = { version = "0.1.0", path = "../../../../scm/lib/clientinfo" }
 sapling-edenapi_types = { version = "0.1.0", path = "../../../../scm/lib/edenapi/types" }
 sapling-repourl = { version = "0.1.0", path = "../../../../scm/lib/repo/url" }
 scuba_ext = { version = "0.1.0", path = "../../../common/scuba_ext" }
 secure_utils = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 sharding_ext = { version = "0.1.0", path = "../../../cmdlib/sharding_ext" }
 sharding_observability = { version = "0.1.0", path = "../../../cmdlib/sharding_observability" }
 slapi_service = { version = "0.1.0", path = "../../slapi/slapi_service" }
@@ -81,11 +81,11 @@ source_control = { version = "0.1.0", path = "../../../scs/if" }
 stats = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 tokio-stream = { version = "0.1.19", features = ["fs", "io-util", "net", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["full"] }
 topo_sort = { version = "0.1.0", path = "../../../common/topo_sort" }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 weight_observer = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 
 [lints]

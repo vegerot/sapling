@@ -8,10 +8,10 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 async_requests_client = { version = "0.1.0", path = "../../../features/async_requests/client" }
-clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }
+clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
 cmdlib_logging = { version = "0.1.0", path = "../../../cmdlib/log" }
 cxx = "1.0.194"
 environment = { version = "0.1.0", path = "../../../cmdlib/environment" }
@@ -33,9 +33,9 @@ scs_methods = { version = "0.1.0", path = "../scs_methods" }
 sharding_ext = { version = "0.1.0", path = "../../../cmdlib/sharding_ext" }
 source_control_services = { version = "0.1.0", path = "../../../scs/if/services" }
 sql_construct = { version = "0.1.0", path = "../../../common/sql_construct" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 tokio-stream = { version = "0.1.19", features = ["fs", "io-util", "net", "signal", "sync", "time"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [lints]
 workspace = true

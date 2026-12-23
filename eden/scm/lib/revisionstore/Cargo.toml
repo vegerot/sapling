@@ -14,15 +14,15 @@ exclude = ["BUCK"]
 name = "revisionstore"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 blob = { version = "0.1.0", path = "../blob" }
-byteorder = "1.5"
+byteorder = "1.5.1"
 flume = "0.12.0"
 fn-error-context = "0.2"
 fs-err = "3.3.2"
 futures = { version = "0.3.34", features = ["async-await", "std"], default-features = false }
-http = "1.5.0"
+http = "1.6.0"
 lfs_protocol = { version = "0.1.0", path = "../../../mononoke/common/lfs_protocol" }
 manifest-augmented-tree = { version = "0.1.0", path = "../manifest-augmented-tree" }
 moka = { version = "0.12.16", features = ["future", "sync"] }
@@ -59,23 +59,23 @@ sapling-types = { version = "0.1.0", path = "../types" }
 sapling-util = { version = "0.2.0", path = "../util" }
 sapling-version = { version = "0.1.0", path = "../version" }
 sapling-vlqencoding = { version = "0.2.0", path = "../vlqencoding" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_derive = "1.0.229"
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_derive = "1.0.230"
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 sha1 = "0.11.0"
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 slex = { version = "0.1.0", path = "../slex" }
-smallvec = { version = "1.16.5", default-features = false }
+smallvec = { version = "1.16.7", default-features = false }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 tokio-stream = { version = "0.1.19", features = ["fs", "io-util", "net", "signal", "sync", "time"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 url = "2.5.8"
 
 [dev-dependencies]
 maplit = "1.0"
 mockito = "1.7.2"
-rand_chacha = "0.10"
+rand_chacha = "0.10.1"
 sapling-eagerepo = { version = "0.1.0", path = "../eagerepo" }
 tempfile = "3.27.0"
 

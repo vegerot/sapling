@@ -6,7 +6,10 @@
 
 # pyre-strict
 
+import argparse
 import configparser
+import contextlib
+import errno
 import io
 import json
 import os
@@ -17,16 +20,18 @@ import sys
 import unittest
 from collections import namedtuple
 from pathlib import Path
-from typing import Any, Dict, Union
+from tempfile import TemporaryDirectory
+from typing import Any, Dict, Optional, Union
 from unittest.mock import MagicMock, Mock, patch
 
 import toml
 import toml.decoder
 from eden.fs.cli import configinterpolator
 from eden.fs.cli.config import EdenInstance
+from eden.fs.service.eden.thrift_types import MountInfo, MountState
 from eden.test_support.testcase import EdenTestCaseBase
 
-from .. import config as config_mod, configutil, util
+from .. import config as config_mod, configutil, main, util
 from ..configinterpolator import EdenConfigInterpolator
 from ..configutil import EdenConfigParser, UnexpectedType
 
@@ -112,6 +117,433 @@ def get_toml_test_file_system_rc() -> str:
 scribe-cat = "/bad/path/to/scribe_cat"
 """
     return cfg_file
+
+
+def get_toml_test_file_reader_switch(
+    source: str,
+    read_state_dir: Union[bool, str, None] = True,
+    enable: Union[bool, str, None] = True,
+    dry_run: Union[bool, str, None] = False,
+) -> str:
+    config = {
+        "edenconfig-read-state-dir": read_state_dir,
+        "enable-config-manager": enable,
+        "config-manager-dry-run": dry_run,
+    }
+    return toml.dumps(
+        {
+            "config": {
+                key: value for key, value in config.items() if value is not None
+            },
+            "test": {"source": source},
+        }
+    )
+
+
+class CheckoutRepositoryPathTest(EdenTestCaseBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.client_dir = self.tmp_dir / "client"
+        self.client_dir.mkdir()
+        self.instance = EdenInstance(
+            self.tmp_dir / "state", self.tmp_dir / "etc", self.tmp_dir / "home"
+        )
+        self.cas_config = {
+            "manifest-digest": "a" * 64 + ":20427",
+            "use-case": "caf-testing",
+            "manifest-type": "caf",
+        }
+
+    def test_cas_path_is_absent_and_stays_absent(self) -> None:
+        for path in (None, ""):
+            with self.subTest(path=path):
+                repository = {"type": "cas"}
+                if path is not None:
+                    repository["path"] = path
+                (self.client_dir / "config.toml").write_text(
+                    toml.dumps(
+                        {
+                            "repository": repository,
+                            config_mod.CAS_REPO_TYPE: self.cas_config,
+                        }
+                    )
+                )
+                checkout = config_mod.EdenCheckout(
+                    self.instance, self.tmp_dir / "mount", self.client_dir
+                )
+                config = checkout.get_config()
+                self.assertIsNone(config.backing_repo)
+                checkout.save_config(config)
+                saved = toml.loads((self.client_dir / "config.toml").read_text())
+                self.assertNotIn("path", saved["repository"])
+                info = self.instance._combine_mount_info([], [checkout])
+                self.assertIsNone(info[checkout.path].backing_repo)
+                with self.assertRaisesRegex(RuntimeError, "no backing repository"):
+                    checkout.get_backing_repo_path()
+
+    def test_other_repositories_require_path(self) -> None:
+        (self.client_dir / "config.toml").write_text('[repository]\ntype = "hg"\n')
+        checkout = config_mod.EdenCheckout(
+            self.instance, self.tmp_dir / "mount", self.client_dir
+        )
+        with self.assertRaisesRegex(config_mod.CheckoutConfigCorruptedError, "path"):
+            checkout.get_config()
+
+    def test_cas_mount_is_not_treated_as_a_local_repository(self) -> None:
+        (self.client_dir / "config.toml").write_text(
+            toml.dumps(
+                {
+                    "repository": {"type": config_mod.CAS_REPO_TYPE},
+                    config_mod.CAS_REPO_TYPE: self.cas_config,
+                }
+            )
+        )
+        checkout = config_mod.EdenCheckout(
+            self.instance, self.tmp_dir / "mount", self.client_dir
+        )
+        with (
+            patch.object(
+                self.instance,
+                "get_checkout_config_for_path",
+                return_value=checkout.get_config(),
+            ),
+            self.assertRaisesRegex(util.RepoError, "no backing repository"),
+        ):
+            config_mod.get_repo_info(
+                self.instance, str(checkout.path), None, False, True, "legacy"
+            )
+
+    def test_empty_daemon_backing_path_is_absent(self) -> None:
+        mount = MountInfo(
+            mountPoint=b"/mount",
+            edenClientPath=b"/client",
+            state=MountState.RUNNING,
+            backingRepoPath=b"",
+        )
+        info = self.instance._combine_mount_info([mount], [])
+        self.assertIsNone(info[Path("/mount")].backing_repo)
+
+
+VALID_CAS_SETTINGS = {
+    "manifest-digest": "a" * 64 + ":20427",
+    "use-case": "caf-testing",
+    "manifest-type": "caf",
+}
+
+
+class CasConfigTest(unittest.TestCase):
+    def read_cas_config(self, section: str) -> config_mod.CheckoutConfig:
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            instance = config_mod.EdenInstance(
+                base / "state", base / "etc", base / "home"
+            )
+            client = base / "client"
+            client.mkdir()
+            (client / "config.toml").write_text(
+                f'{section}\n[repository]\ntype = "{config_mod.CAS_REPO_TYPE}"\n'
+            )
+            return config_mod.EdenCheckout(
+                instance, base / "mount", client
+            ).get_config()
+
+    def test_missing_cas_section_is_rejected(self) -> None:
+        for section in ("", "[cas]"):
+            with (
+                self.subTest(section=section),
+                self.assertRaisesRegex(
+                    config_mod.CheckoutConfigCorruptedError,
+                    "manifest-digest: .*non-empty string expected",
+                ),
+            ):
+                self.read_cas_config(section)
+
+    def test_missing_or_empty_cas_settings_are_rejected(self) -> None:
+        for field in VALID_CAS_SETTINGS:
+            for value in (None, ""):
+                settings = VALID_CAS_SETTINGS.copy()
+                if value is None:
+                    del settings[field]
+                else:
+                    settings[field] = value
+                with (
+                    self.subTest(field=field, value=value),
+                    self.assertRaisesRegex(
+                        config_mod.CheckoutConfigCorruptedError,
+                        rf"\[cas\] for {field}: .*non-empty string expected",
+                    ),
+                ):
+                    self.read_cas_config(
+                        toml.dumps({config_mod.CAS_REPO_TYPE: settings})
+                    )
+
+    def test_invalid_cas_section_is_rejected(self) -> None:
+        with self.assertRaisesRegex(
+            config_mod.CheckoutConfigCorruptedError, r"invalid \[cas\] section"
+        ):
+            self.read_cas_config('cas = "invalid"')
+
+    def test_non_string_cas_settings_are_rejected(self) -> None:
+        for field, value in (
+            ("manifest-digest", 42),
+            ("use-case", True),
+            ("manifest-type", []),
+        ):
+            settings: dict[str, object] = dict(VALID_CAS_SETTINGS)
+            settings[field] = value
+            with (
+                self.subTest(field=field, value=value),
+                self.assertRaisesRegex(
+                    config_mod.CheckoutConfigCorruptedError,
+                    rf"\[cas\] for {field}: .*string expected",
+                ),
+            ):
+                self.read_cas_config(toml.dumps({config_mod.CAS_REPO_TYPE: settings}))
+
+    def test_cas_settings_survive_checkout_round_trip(self) -> None:
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            instance = config_mod.EdenInstance(
+                base / "state", base / "etc", base / "home"
+            )
+            digest = "a" * 64 + ":20427"
+            checkout_config = config_mod.create_checkout_config(
+                repo=util.CasRepo(digest),
+                instance=instance,
+                nfs=False,
+                case_sensitive=True,
+                overlay_type="legacy",
+            )._replace(
+                cas=config_mod.CasConfig(
+                    manifest_digest=digest,
+                    use_case="caf-testing",
+                    manifest_type="caf",
+                ),
+            )
+            client = base / "client"
+            client.mkdir()
+            checkout = config_mod.EdenCheckout(instance, base / "mount", client)
+            checkout.save_config(checkout_config)
+            reread = config_mod.EdenCheckout(
+                instance, base / "mount", client
+            ).get_config()
+            self.assertEqual(reread.scm_type, config_mod.CAS_REPO_TYPE)
+            self.assertEqual(reread.cas, checkout_config.cas)
+            checkout.save_config(reread)
+            self.assertEqual(
+                toml.loads((client / "config.toml").read_text())[
+                    config_mod.CAS_REPO_TYPE
+                ],
+                {
+                    "manifest-digest": digest,
+                    "use-case": "caf-testing",
+                    "manifest-type": "caf",
+                },
+            )
+
+    def test_clone_persists_native_directory_root(self) -> None:
+        with TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            instance = config_mod.EdenInstance(
+                base / "state", base / "etc", base / "home"
+            )
+            digest = "a" * 64 + ":20427"
+            checkout_config = config_mod.create_checkout_config(
+                repo=util.CasRepo(digest),
+                instance=instance,
+                nfs=False,
+                case_sensitive=True,
+                overlay_type="legacy",
+            )._replace(
+                cas=config_mod.CasConfig(
+                    manifest_digest=digest,
+                    use_case="caf-testing",
+                    manifest_type="caf",
+                ),
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    EDEN_CLIENT_CORRELATOR="caf-id",
+                    EDEN_CLIENT_ENTRY_POINT="virtual_cas",
+                ),
+                patch.object(instance, "get_thrift_client") as client,
+                patch.object(instance, "_post_clone_checkout_setup"),
+            ):
+                mount_rpc = client.return_value.__enter__.return_value.mount
+                instance.clone(checkout_config, str(base / "mount"), digest)
+                mount = mount_rpc.call_args.args[0]
+                self.assertEqual(mount.cri.correlator, "caf-id")
+                self.assertEqual(mount.cri.entry_point, "virtual_cas")
+
+                os.environ["EDEN_CLIENT_CORRELATOR"] = "mount-id"
+                instance.mount(base / "mount", read_only=False)
+                self.assertEqual(mount_rpc.call_args.args[0].cri.correlator, "mount-id")
+
+                del os.environ["EDEN_CLIENT_CORRELATOR"]
+                instance.mount(base / "mount", read_only=False)
+                self.assertIsNone(mount_rpc.call_args.args[0].cri)
+            client_dir = Path(mount.edenClientPath.decode())
+            root_bytes = b"\x20d:" + digest.encode() + b":/"
+            self.assertEqual((client_dir / "SNAPSHOT").read_bytes()[12:], root_bytes)
+            snapshot = config_mod.get_snapshot(
+                client_dir / "SNAPSHOT", config_mod.CAS_REPO_TYPE
+            )
+            self.assertEqual(snapshot.working_copy_parent, "cas:" + root_bytes.hex())
+            self.assertEqual(snapshot.last_checkout_hash, snapshot.working_copy_parent)
+
+    def test_snapshot_renders_binary_root_metadata(self) -> None:
+        root = b"\x60\x09\x08\xff\x00\x00\x00\x00\x00\x00\x00d:digest:/dir"
+        rendered, filter_id = config_mod.parse_snapshot_component(
+            root, config_mod.CAS_REPO_TYPE
+        )
+        self.assertEqual(
+            rendered, "cas:600908ff00000000000000643a6469676573743a2f646972"
+        )
+        self.assertIsNone(filter_id)
+
+    def test_source_requires_pinned_digest(self) -> None:
+        for source in (
+            "ads_dper3",
+            "ads_dper3:611",
+            "a" * 64 + ":-1",
+            "a" * 64 + ":01",
+            "a" * 64 + ":18446744073709551616",
+            "a" * 64 + ":" + "9" * 100,
+        ):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                util.create_caf_rootid(source)
+
+    def test_source_accepts_uint64_size_limits(self) -> None:
+        for size in ("0", "18446744073709551615"):
+            source = "a" * 64 + ":" + size
+            with self.subTest(size=size):
+                self.assertEqual(
+                    util.create_caf_rootid(source), b"\x20d:" + source.encode() + b":/"
+                )
+
+    def test_source_does_not_assume_a_hash_algorithm(self) -> None:
+        for hash_size in (40, 64, 128):
+            source = "a" * hash_size + ":20427"
+            with self.subTest(hash_size=hash_size):
+                self.assertEqual(
+                    util.create_caf_rootid(source), b"\x20d:" + source.encode() + b":/"
+                )
+
+
+class CasCloneArgumentsTest(unittest.TestCase):
+    @patch("eden.fs.cli.main.sys.platform", "linux")
+    def test_cas_clone_passes_the_manifest_and_settings(self) -> None:
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            args = main.create_parser().parse_args(
+                [
+                    "clone",
+                    VALID_CAS_SETTINGS["manifest-digest"],
+                    str(base / "mount"),
+                    "--backing-store",
+                    config_mod.CAS_REPO_TYPE,
+                    "--cas-use-case",
+                    VALID_CAS_SETTINGS["use-case"],
+                    "--cas-manifest-type",
+                    VALID_CAS_SETTINGS["manifest-type"],
+                ]
+            )
+            args.config_dir = base / "state"
+            args.etc_eden_dir = base / "etc"
+            args.home_dir = base / "home"
+            with (
+                patch.object(config_mod.EdenInstance, "check_health") as health,
+                patch.object(config_mod.EdenInstance, "clone") as clone,
+                patch.object(util, "get_hg_repo") as repo_lookup,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                health.return_value.is_starting.return_value = False
+                health.return_value.is_healthy.return_value = True
+                result = main.CloneCmd(argparse.ArgumentParser()).run(args)
+            self.assertEqual(result, 0)
+            clone.assert_called_once()
+            repo_lookup.assert_not_called()
+            self.assertEqual(clone.call_args.args[2], args.repo)
+            self.assertEqual(
+                clone.call_args.args[0].cas,
+                config_mod.CasConfig(
+                    manifest_digest=args.repo,
+                    use_case=args.cas_use_case,
+                    manifest_type=args.cas_manifest_type,
+                ),
+            )
+
+    def test_cas_rejects_unsupported_platforms_before_creating_checkout(self) -> None:
+        for platform in ("darwin", "win32"):
+            with (
+                self.subTest(platform=platform),
+                patch("eden.fs.cli.main.sys.platform", platform),
+                TemporaryDirectory() as temp,
+            ):
+                base = Path(temp)
+                args = main.create_parser().parse_args(
+                    [
+                        "clone",
+                        "a" * 64 + ":20427",
+                        str(base / "mount"),
+                        "--backing-store=cas",
+                        "--cas-use-case=caf-testing",
+                        "--cas-manifest-type=caf",
+                    ]
+                )
+                args.config_dir = base / "state"
+                args.etc_eden_dir = base / "etc"
+                args.home_dir = base / "home"
+                stderr = io.StringIO()
+                with (
+                    patch("eden.fs.cli.main.get_eden_instance") as get_instance,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    result = main.CloneCmd(argparse.ArgumentParser()).run(args)
+                self.assertEqual(result, 1)
+                self.assertIn(
+                    "CAS backing store is only available on Linux", stderr.getvalue()
+                )
+                get_instance.assert_not_called()
+                self.assertFalse(args.config_dir.exists())
+                self.assertFalse((base / "mount").exists())
+
+    @patch("eden.fs.cli.main.sys.platform", "linux")
+    def test_cas_rejects_revision_argument(self) -> None:
+        for revision in ("HEAD", "a" * 64 + ":20427"):
+            with self.subTest(revision=revision):
+                args = main.create_parser().parse_args(
+                    [
+                        "clone",
+                        "a" * 64 + ":20427",
+                        "mount",
+                        "--backing-store",
+                        "cas",
+                        "--rev",
+                        revision,
+                    ]
+                )
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    result = main.CloneCmd(argparse.ArgumentParser()).run(args)
+                self.assertEqual(result, 1)
+                self.assertIn("--rev is not supported for CAS", stderr.getvalue())
+
+    def test_cas_settings_are_rejected_for_other_backing_stores(self) -> None:
+        for flag, value in (
+            ("--cas-use-case", "caf-testing"),
+            ("--cas-manifest-type", "caf"),
+        ):
+            with self.subTest(flag=flag):
+                args = main.create_parser().parse_args(
+                    ["clone", "repo", "mount", flag, value]
+                )
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    result = main.CloneCmd(argparse.ArgumentParser()).run(args)
+                self.assertEqual(result, 1)
+                self.assertIn(f"{flag} requires --backing-store=cas", stderr.getvalue())
 
 
 class TomlConfigTest(EdenTestCaseBase):
@@ -330,6 +762,236 @@ prefetching-enable = true
 
     def write_user_config(self, content: str) -> None:
         (self._home_dir / ".edenrc").write_text(content)
+
+    def write_etc_dynamic_config(self, content: str) -> None:
+        (self._etc_eden_dir / "edenfs_dynamic.rc").write_text(content)
+
+    def get_config_without_config_dir(self) -> EdenInstance:
+        return EdenInstance(
+            None, self._etc_eden_dir, self._home_dir, self._interpolate_dict
+        )
+
+    def default_state_dir(self) -> Path:
+        return (self._home_dir / "local" / ".eden").resolve()
+
+    def test_dynamic_config_does_not_change_state_dir(self) -> None:
+        dynamic_state_dir = str(self.tmp_dir / "dynamic-state")
+        self.write_etc_dynamic_config(
+            toml.dumps({"core": {"edenDirectory": dynamic_state_dir}})
+        )
+
+        cfg = self.get_config_without_config_dir()
+
+        self.assertEqual(cfg.state_dir, self.default_state_dir())
+        self.assertEqual(
+            cfg.get_config_value("core.edenDirectory", default=""), dynamic_state_dir
+        )
+
+    def test_dynamic_config_does_not_override_system_config_state_dir(self) -> None:
+        (self._etc_eden_dir / "edenfs.rc").write_text(
+            toml.dumps({"core": {"edenDirectory": "${HOME}/system-eden"}})
+        )
+        self.write_etc_dynamic_config(
+            toml.dumps({"core": {"edenDirectory": "${HOME}/dynamic-eden"}})
+        )
+
+        cfg = self.get_config_without_config_dir()
+
+        self.assertEqual(cfg.state_dir, (self._home_dir / "system-eden").resolve())
+
+    def test_system_config_sets_state_dir(self) -> None:
+        (self._etc_eden_dir / "edenfs.rc").write_text(
+            toml.dumps({"core": {"edenDirectory": "${HOME}/system-eden"}})
+        )
+
+        cfg = self.get_config_without_config_dir()
+
+        self.assertEqual(cfg.state_dir, (self._home_dir / "system-eden").resolve())
+
+    def test_config_d_file_sets_state_dir(self) -> None:
+        (self._config_d / "state.toml").write_text(
+            toml.dumps({"core": {"edenDirectory": "${HOME}/config-d-eden"}})
+        )
+
+        cfg = self.get_config_without_config_dir()
+
+        self.assertEqual(cfg.state_dir, (self._home_dir / "config-d-eden").resolve())
+
+    def test_user_config_sets_state_dir(self) -> None:
+        self.write_user_config(
+            toml.dumps({"core": {"edenDirectory": "${HOME}/custom-eden"}})
+        )
+
+        cfg = self.get_config_without_config_dir()
+
+        self.assertEqual(cfg.state_dir, (self._home_dir / "custom-eden").resolve())
+
+    def test_state_dir_is_the_default_when_no_config_sets_it(self) -> None:
+        self.assertEqual(
+            self.get_config_without_config_dir().state_dir, self.default_state_dir()
+        )
+
+    def test_state_dir_default_on_windows(self) -> None:
+        with patch("sys.platform", "win32"):
+            cfg = self.get_config_without_config_dir()
+
+        self.assertEqual(cfg.state_dir, (self._home_dir / ".eden").resolve())
+
+    def state_dir_dynamic_config_path(self) -> Path:
+        return self._state_dir.resolve() / "config" / "edenfs_dynamic.rc"
+
+    def write_state_dir_dynamic_config(
+        self, content: str = get_toml_test_file_reader_switch("state-dir")
+    ) -> None:
+        path = self.state_dir_dynamic_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    def write_etc_reader_switch(
+        self,
+        read_state_dir: Union[bool, str, None] = True,
+        enable: Union[bool, str, None] = True,
+        dry_run: Union[bool, str, None] = False,
+    ) -> None:
+        self.write_etc_dynamic_config(
+            get_toml_test_file_reader_switch(
+                "etc-eden", read_state_dir, enable, dry_run
+            )
+        )
+
+    def assert_dynamic_source(self, expected: str) -> None:
+        self.assertEqual(
+            self.get_config().get_config_value("test.source", default=""), expected
+        )
+
+    def test_switch_off_reads_etc_eden_file(self) -> None:
+        self.write_etc_reader_switch(read_state_dir=False)
+        self.write_state_dir_dynamic_config()
+        self.assert_dynamic_source("etc-eden")
+
+    def test_switch_on_and_write_mode_reads_state_dir_file(self) -> None:
+        self.write_etc_reader_switch()
+        self.write_state_dir_dynamic_config()
+
+        cfg = self.get_config()
+
+        self.assertEqual(cfg.get_config_value("test.source", default=""), "state-dir")
+        self.assertIn(self.state_dir_dynamic_config_path(), cfg.get_rc_files())
+        self.assertNotIn(self._etc_eden_dir / "edenfs_dynamic.rc", cfg.get_rc_files())
+
+    def test_switch_on_and_dry_run_reads_etc_eden_file(self) -> None:
+        self.write_etc_reader_switch(dry_run=True)
+        self.write_state_dir_dynamic_config()
+        self.assert_dynamic_source("etc-eden")
+
+    def test_config_manager_off_reads_etc_eden_file(self) -> None:
+        self.write_etc_reader_switch(enable=False)
+        self.write_state_dir_dynamic_config()
+        self.assert_dynamic_source("etc-eden")
+
+    def test_missing_key_has_its_default(self) -> None:
+        self.write_state_dir_dynamic_config()
+        for missing, content in (
+            (
+                "switch",
+                get_toml_test_file_reader_switch("etc-eden", read_state_dir=None),
+            ),
+            ("enable", get_toml_test_file_reader_switch("etc-eden", enable=None)),
+            ("dry-run", get_toml_test_file_reader_switch("etc-eden", dry_run=None)),
+        ):
+            with self.subTest(missing=missing):
+                self.write_etc_dynamic_config(content)
+                self.assert_dynamic_source("etc-eden")
+
+    def test_switch_on_without_state_dir_file_reads_etc_eden_file(self) -> None:
+        self.write_etc_reader_switch()
+        self.assert_dynamic_source("etc-eden")
+
+    def test_no_etc_eden_file_ignores_state_dir_file(self) -> None:
+        self.write_state_dir_dynamic_config()
+        self.assert_dynamic_source("")
+
+    def test_user_config_turns_off_switch(self) -> None:
+        self.write_etc_reader_switch()
+        self.write_state_dir_dynamic_config()
+        self.write_user_config(
+            toml.dumps({"config": {"edenconfig-read-state-dir": False}})
+        )
+        self.assert_dynamic_source("etc-eden")
+
+    def test_state_dir_file_cannot_turn_off_switch(self) -> None:
+        self.write_etc_reader_switch()
+        self.write_state_dir_dynamic_config(
+            get_toml_test_file_reader_switch(
+                "state-dir", read_state_dir=False, dry_run=True
+            )
+        )
+        self.assert_dynamic_source("state-dir")
+
+    def test_state_dir_file_that_does_not_parse_is_still_chosen(self) -> None:
+        self.write_etc_reader_switch()
+        self.write_state_dir_dynamic_config("[invalid\n")
+
+        cfg = self.get_config()
+
+        self.assertEqual(cfg.get_config_value("test.source", default=""), "")
+        self.assertIn(self.state_dir_dynamic_config_path(), cfg.get_rc_files())
+
+    def test_state_dir_file_that_cannot_be_checked_reads_etc_eden_file(self) -> None:
+        self.write_etc_reader_switch()
+        self.write_state_dir_dynamic_config()
+        state_dir_path = self.state_dir_dynamic_config_path()
+        original_stat = Path.stat
+
+        def stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == state_dir_path:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return original_stat(path, follow_symlinks=follow_symlinks)
+
+        with patch.object(Path, "stat", stat):
+            with self.assertLogs(configutil.log, level="WARNING") as logs:
+                self.assert_dynamic_source("etc-eden")
+
+        self.assertIn(str(state_dir_path), "\n".join(logs.output))
+
+    def test_string_values_read_state_dir_file(self) -> None:
+        self.write_etc_reader_switch(
+            read_state_dir="true", enable="true", dry_run="false"
+        )
+        self.write_state_dir_dynamic_config()
+        self.assert_dynamic_source("state-dir")
+
+    def test_string_dry_run_true_reads_etc_eden_file(self) -> None:
+        self.write_etc_reader_switch(dry_run="true")
+        self.write_state_dir_dynamic_config()
+        self.assert_dynamic_source("etc-eden")
+
+    def test_value_that_is_not_a_bool_has_its_default(self) -> None:
+        self.write_etc_reader_switch(read_state_dir="yes")
+        self.write_state_dir_dynamic_config()
+
+        with self.assertLogs(configutil.log, level="WARNING") as logs:
+            self.assert_dynamic_source("etc-eden")
+
+        self.assertIn("config.edenconfig-read-state-dir", "\n".join(logs.output))
+
+    def test_constructor_does_not_read_config_files(self) -> None:
+        self.write_etc_dynamic_config("config = true\n")
+
+        cfg = self.get_config()
+
+        with self.assertRaisesRegex(Exception, "Malformed config"):
+            cfg.get_config_value("test.source", default="")
+
+    def test_load_eden_config_reads_etc_eden_file(self) -> None:
+        self.write_etc_reader_switch()
+        self.write_state_dir_dynamic_config()
+
+        parser = configutil.load_eden_config(
+            self._etc_eden_dir, self._home_dir, self._interpolate_dict
+        )
+
+        self.assertEqual(parser.get_str("test", "source", default=""), "etc-eden")
 
     def test_combine_mount_info_skips_missing_configured_checkout_state(self) -> None:
         cfg = self.get_config()

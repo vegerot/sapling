@@ -8,7 +8,7 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-stream = "0.3"
 async-trait = "0.1.92"
 async_requests = { version = "0.1.0", path = ".." }
@@ -19,7 +19,6 @@ commit_graph = { version = "0.1.0", path = "../../../repo_attributes/commit_grap
 context = { version = "0.1.0", path = "../../../servers/slapi/slapi_server/context" }
 derivation_pipeline_driver = { version = "0.1.0", path = "../../../derived_data/derivation_pipeline_driver" }
 derived_data_manager = { version = "0.1.0", path = "../../../derived_data/manager" }
-enabled_derived_data_types = { version = "0.1.0", path = "../../../repo_attributes/enabled_derived_data_types" }
 ephemeral_blobstore = { version = "0.1.0", path = "../../../blobstore/ephemeral_blobstore" }
 executor_lib = { version = "0.1.0", path = "../../../cmdlib/sharding" }
 futures = { version = "0.3.34", features = ["async-await", "compat"] }
@@ -46,8 +45,8 @@ scs_methods = { version = "0.1.0", path = "../../../servers/scs/scs_methods" }
 source_control = { version = "0.1.0", path = "../../../scs/if" }
 stats = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 throttledblob = { version = "0.1.0", path = "../../../blobstore/throttledblob" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 bonsai_hg_mapping = { version = "0.1.0", path = "../../../repo_attributes/bonsai_hg_mapping" }

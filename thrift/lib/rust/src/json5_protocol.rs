@@ -40,6 +40,7 @@ use bytes::Buf;
 use bytes::BufMut;
 use bytes::Bytes;
 use bytes::BytesMut;
+use json5::char::is_json5_identifier;
 use serde::de;
 use serde::de::MapAccess;
 use serde::de::SeqAccess;
@@ -86,7 +87,7 @@ pub enum Json5Mode {
     /// Emit strict JSON. This is the stable default and remains valid JSON5.
     #[default]
     BasicJson,
-    /// Emit JSON5 conveniences such as unquoted keys and trailing commas.
+    /// Emit JSON5 conveniences: trailing commas, and `NaN` and `Infinity` unquoted.
     Json5,
 }
 
@@ -102,7 +103,7 @@ impl Default for Json5WriterOptions {
     fn default() -> Self {
         Self {
             mode: Json5Mode::BasicJson,
-            indent_width: 0,
+            indent_width: 2,
             binary_as_base64_string: false,
         }
     }
@@ -112,7 +113,7 @@ impl Json5WriterOptions {
     pub const fn basic_json() -> Self {
         Self {
             mode: Json5Mode::BasicJson,
-            indent_width: 0,
+            indent_width: 2,
             binary_as_base64_string: false,
         }
     }
@@ -120,7 +121,7 @@ impl Json5WriterOptions {
     pub const fn json5() -> Self {
         Self {
             mode: Json5Mode::Json5,
-            indent_width: 0,
+            indent_width: 2,
             binary_as_base64_string: false,
         }
     }
@@ -522,7 +523,7 @@ impl<B: BufMutExt> ProtocolWriter for Json5ProtocolSerializer<B> {
         );
         let root = self.root.take().expect("missing root JSON5 value");
         let mut output = Vec::new();
-        write_value(&mut output, &root, self.options, 0, false)
+        write_value(&mut output, &root, self.options, 0)
             .expect("writing JSON5 into memory cannot fail");
         self.buffer.put_slice(&output);
         self.buffer.finalize()
@@ -606,7 +607,6 @@ fn write_value(
     value: &Value,
     options: Json5WriterOptions,
     depth: usize,
-    object_name: bool,
 ) -> std::io::Result<()> {
     match value {
         Value::Null => output.put_slice(b"null"),
@@ -617,7 +617,7 @@ fn write_value(
                 Some(name) => format!("{name} ({value})"),
                 None => format!("({value})"),
             };
-            write_string(output, &encoded, options, object_name);
+            write_string(output, &encoded);
         }
         Value::Float32(value) if value.is_nan() => {
             write_special_float(output, signed_nan(*value), options.mode)
@@ -641,14 +641,9 @@ fn write_value(
         Value::Float64(value) | Value::ParsedFloat { value, .. } => {
             write_finite_float(output, value, 16)
         }
-        Value::String(value) => write_string(output, value, options, object_name),
+        Value::String(value) => write_string(output, value),
         Value::Binary(value) if options.binary_as_base64_string => {
-            write_string(
-                output,
-                &STANDARD_NO_PAD_INDIFFERENT.encode(value),
-                options,
-                object_name,
-            );
+            write_string(output, &STANDARD_NO_PAD_INDIFFERENT.encode(value));
         }
         Value::Binary(value) => {
             let (encoding, encoded) = match printable_utf8(value) {
@@ -753,18 +748,8 @@ fn printable_utf8(value: &[u8]) -> Option<&str> {
     })
 }
 
-fn write_string(output: &mut Vec<u8>, value: &str, options: Json5WriterOptions, object_name: bool) {
-    if object_name && options.mode == Json5Mode::Json5 && is_identifier(value) {
-        output.put_slice(value.as_bytes());
-    } else {
-        serde_json::to_writer(output, value).expect("writing JSON into memory cannot fail");
-    }
-}
-
-fn is_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    matches!(chars.next(), Some('_' | '$' | 'a'..='z' | 'A'..='Z'))
-        && chars.all(|ch| matches!(ch, '_' | '$' | 'a'..='z' | 'A'..='Z' | '0'..='9'))
+fn write_string(output: &mut Vec<u8>, value: &str) {
+    serde_json::to_writer(output, value).expect("writing JSON into memory cannot fail");
 }
 
 fn write_array(
@@ -776,7 +761,7 @@ fn write_array(
     output.put_u8(b'[');
     for (index, value) in values.iter().enumerate() {
         write_separator(output, index, options, depth + 1);
-        write_value(output, value, options, depth + 1, false)?;
+        write_value(output, value, options, depth + 1)?;
     }
     write_container_end(output, values.is_empty(), options, depth, b']');
     Ok(())
@@ -791,12 +776,12 @@ fn write_object(
     output.put_u8(b'{');
     for (index, (name, value)) in fields.iter().enumerate() {
         write_separator(output, index, options, depth + 1);
-        write_string(output, name, options, true);
+        write_string(output, name);
         output.put_u8(b':');
         if options.indent_width != 0 {
             output.put_u8(b' ');
         }
-        write_value(output, value, options, depth + 1, false)?;
+        write_value(output, value, options, depth + 1)?;
     }
     write_container_end(output, fields.is_empty(), options, depth, b'}');
     Ok(())
@@ -811,12 +796,12 @@ fn write_struct(
     output.put_u8(b'{');
     for (index, (_, name, value)) in fields.iter().enumerate() {
         write_separator(output, index, options, depth + 1);
-        write_string(output, name, options, true);
+        write_string(output, name);
         output.put_u8(b':');
         if options.indent_width != 0 {
             output.put_u8(b' ');
         }
-        write_value(output, value, options, depth + 1, false)?;
+        write_value(output, value, options, depth + 1)?;
     }
     write_container_end(output, fields.is_empty(), options, depth, b'}');
     Ok(())
@@ -993,19 +978,23 @@ impl ProtocolReader for Json5ProtocolDeserializer {
         let Some(ReadFrame::Struct(values)) = self.stack.last_mut() else {
             bail!("JSON5 field outside a struct");
         };
-        let Some((name, value)) = values.pop_front() else {
-            return Ok((field(&[]), TType::Stop, -1));
+        // A null member is absent. Returning it would make generated union code
+        // count it as a second member.
+        let (name, value) = loop {
+            let Some((name, value)) = values.pop_front() else {
+                return Ok((field(&[]), TType::Stop, -1));
+            };
+            let (_, provided_id) = parse_identifier(&name)?;
+            provided_id
+                .map(i16::try_from)
+                .transpose()
+                .context("JSON5 field ID is outside the i16 range")?;
+            if !matches!(value, Value::Null) {
+                break (name, value);
+            }
         };
         let value_type = value.kind();
-        let (_, provided_id) = parse_identifier(&name)?;
-        provided_id
-            .map(i16::try_from)
-            .transpose()
-            .context("JSON5 field ID is outside the i16 range")?;
         self.set_value(value)?;
-        if value_type == TType::Void {
-            return Ok((field(name.as_bytes()), value_type, -1));
-        }
 
         let known = resolve_field(&name, fields)?;
         match known {
@@ -1403,7 +1392,7 @@ fn normalize_json5_numbers(
                 index += 1;
             }
             ScanState::Normal => {
-                let Some(end) = number_token_end(bytes, index) else {
+                let Some(end) = number_token_end(input, index) else {
                     index += 1;
                     continue;
                 };
@@ -1458,8 +1447,14 @@ fn normalize_json5_numbers(
     Ok((normalized, tokens))
 }
 
-fn number_token_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if start != 0 && is_identifier_continue(bytes[start - 1]) {
+fn number_token_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    // A number starts with one of these bytes, and not within an identifier.
+    // They are all ASCII, so `start` is a character boundary and slicing the
+    // input there cannot panic.
+    if !matches!(bytes[start], b'+' | b'-' | b'.' | b'0'..=b'9' | b'I' | b'N')
+        || input[..start].ends_with(is_identifier_continue)
+    {
         return None;
     }
 
@@ -1472,9 +1467,7 @@ fn number_token_end(bytes: &[u8], start: usize) -> Option<usize> {
         let suffix: &[u8] = if first == b'I' { b"Infinity" } else { b"NaN" };
         let end = index.checked_add(suffix.len())?;
         return (bytes.get(index..end) == Some(suffix)
-            && bytes
-                .get(end)
-                .is_none_or(|byte| !is_identifier_continue(*byte)))
+            && !input[end..].starts_with(is_identifier_continue))
         .then_some(end);
     }
     if !first.is_ascii_digit() && first != b'.' {
@@ -1492,8 +1485,8 @@ fn is_number_part(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
 }
 
-fn is_identifier_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
+fn is_identifier_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || (!c.is_ascii() && is_json5_identifier(c))
 }
 
 fn is_hex_token(token: &str) -> bool {
@@ -1785,7 +1778,7 @@ pub trait DeserializeSlice: Deserialize<Json5ProtocolDeserializer> {}
 
 impl<T> DeserializeSlice for T where T: Deserialize<Json5ProtocolDeserializer> {}
 
-/// Serializes a Thrift value as compact, deterministic basic JSON.
+/// Serializes a Thrift value as deterministic basic JSON.
 pub fn serialize<T>(value: T) -> Bytes
 where
     T: Serializable,
@@ -1803,7 +1796,7 @@ where
     serializer.finish()
 }
 
-/// Serializes a borrowed Thrift value as compact, deterministic basic JSON.
+/// Serializes a borrowed Thrift value as deterministic basic JSON.
 pub fn serialize_ref<T>(value: &T) -> Bytes
 where
     T: SerializeRef,

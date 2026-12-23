@@ -105,8 +105,6 @@ use deletion_log::SqlDeletionLog;
 use derived_data_client_library::Client as DerivationServiceClient;
 use derived_data_remote::DerivationClient;
 use derived_data_remote::RemoteDerivationOptions;
-use enabled_derived_data_types::ArcEnabledDerivedDataTypes;
-use enabled_derived_data_types::SqlEnabledDerivedDataTypesBuilder;
 use environment::BookmarkCacheAddress;
 use environment::BookmarkCacheDerivedData;
 use environment::BookmarkCacheKind;
@@ -347,6 +345,15 @@ impl<K: Clone + Eq + Hash, V: Clone> RepoFactoryCache<K, V> {
                 Err(e)
             }
         }
+    }
+
+    /// The values initialized so far.
+    fn values(&self) -> Vec<V> {
+        self.cache
+            .lock()
+            .values()
+            .filter_map(|cell| cell.get().cloned())
+            .collect()
     }
 }
 
@@ -648,6 +655,12 @@ impl RepoFactory {
             .await
     }
 
+    /// The redaction data loaded so far, one for each metadata database whose
+    /// repos redact blobs, which every repo built with redaction shares.
+    pub fn loaded_redacted_blobs(&self) -> Vec<Arc<RedactedBlobs>> {
+        self.redacted_blobs.values()
+    }
+
     pub async fn redaction_config_blobstore_from_config(
         &self,
         config: &BlobConfig,
@@ -809,9 +822,6 @@ pub enum RepoFactoryError {
 
     #[error("Error opening repo-manifest-mapping")]
     RepoManifestMapping,
-
-    #[error("Error opening enabled-derived-data-types")]
-    EnabledDerivedDataTypes,
 
     #[error("Error opening pushrebase mutation mapping")]
     PushrebaseMutationMapping,
@@ -1245,18 +1255,6 @@ impl RepoFactory {
                 Ok(Arc::new(mapping) as ArcRepoManifestMapping)
             })
             .await
-    }
-
-    pub async fn enabled_derived_data_types(
-        &self,
-        repo_config: &ArcRepoConfig,
-    ) -> Result<ArcEnabledDerivedDataTypes> {
-        let enabled_derived_data_types = self
-            .open_sql::<SqlEnabledDerivedDataTypesBuilder>(repo_config)
-            .await
-            .context(RepoFactoryError::EnabledDerivedDataTypes)?
-            .build();
-        Ok(Arc::new(enabled_derived_data_types))
     }
 
     pub async fn pushrebase_mutation_mapping(
@@ -2105,12 +2103,11 @@ impl RepoFactory {
                 Arc::new(sql_storage)
             };
 
-        match &repo_config
-            .commit_graph_config
-            .preloaded_commit_graph_blobstore_key
-        {
+        let commit_graph_config = &repo_config.commit_graph_config;
+        match &commit_graph_config.preloaded_commit_graph_blobstore_key {
             Some(preloaded_commit_graph_key)
-                if !self.env.commit_graph_options.skip_preloading_commit_graph =>
+                if commit_graph_config.preload
+                    && !self.env.commit_graph_options.skip_preloading_commit_graph =>
             {
                 let blobstore_without_cache = self
                     .mutable_repo_blobstore_from_blobstore(

@@ -221,6 +221,15 @@ bool overlayDiscards(const EdenMount& mount, PathComponentPiece name) {
       name.view().starts_with("._");
 }
 
+/**
+ * Whether name in dir is the directory that fseventsd makes at the root of a
+ * local volume for its event log. In a checkout it would be an untracked
+ * directory. fseventsd delivers events without it.
+ */
+bool isFseventsdLog(InodeNumber dir, PathComponentPiece name) {
+  return dir == kRootNodeId && name.view() == ".fseventsd";
+}
+
 ImmediateFuture<FSKitDispatcher::CreateRes> discardedName() {
   return makeImmediateFuture<FSKitDispatcher::CreateRes>(
       std::system_error(EACCES, std::generic_category()));
@@ -332,6 +341,30 @@ ImmediateFuture<FSKitDispatcher::LookupRes> FSKitDispatcherImpl::lookup(
       });
 }
 
+ImmediateFuture<std::optional<FSKitDispatcher::LookupRes>>
+FSKitDispatcherImpl::lookupIfExists(
+    InodeNumber dir,
+    PathComponent name,
+    const ObjectFetchContextPtr& context) {
+  return inodeMap_->lookupTreeInode(dir, context)
+      .thenValue([name = std::move(name),
+                  context = context.copy()](const TreeInodePtr& inode) mutable {
+        auto childFut = inode->getOrLoadNamedChildIfExists(name, context);
+        return std::move(childFut).thenValue(
+            [context = std::move(context)](
+                std::optional<TreeInode::NamedChild>&& child)
+                -> ImmediateFuture<std::optional<LookupRes>> {
+              if (!child) {
+                return std::optional<LookupRes>{};
+              }
+              return statFoundChild(std::move(*child), context)
+                  .thenValue([](LookupRes&& found) {
+                    return std::optional<LookupRes>{std::move(found)};
+                  });
+            });
+      });
+}
+
 ImmediateFuture<std::string> FSKitDispatcherImpl::readlink(
     InodeNumber ino,
     const ObjectFetchContextPtr& context) {
@@ -372,15 +405,6 @@ ImmediateFuture<size_t> FSKitDispatcherImpl::write(
       });
 }
 
-ImmediateFuture<folly::Unit> FSKitDispatcherImpl::fsync(
-    InodeNumber ino,
-    bool datasync,
-    const ObjectFetchContextPtr& context) {
-  return inodeMap_->lookupFileInode(ino, context)
-      .thenValue(
-          [datasync](FileInodePtr inode) { return inode->fsync(datasync); });
-}
-
 ImmediateFuture<FSKitDispatcher::CreateRes> FSKitDispatcherImpl::create(
     InodeNumber dir,
     PathComponent name,
@@ -394,7 +418,7 @@ ImmediateFuture<FSKitDispatcher::CreateRes> FSKitDispatcherImpl::mkdir(
     PathComponent name,
     mode_t mode,
     const ObjectFetchContextPtr& context) {
-  if (overlayDiscards(*mount_, name)) {
+  if (overlayDiscards(*mount_, name) || isFseventsdLog(dir, name)) {
     return discardedName();
   }
   return inodeMap_->lookupTreeInode(dir, context)

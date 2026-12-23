@@ -578,6 +578,7 @@ void SaplingBackingStore::getTreeBatch(
   for (auto& request : requests) {
     raw_requests.emplace_back(
         sapling::Request{
+            request.oid.rustNode(),
             request.oid.rustData(),
             request.cause,
         });
@@ -859,6 +860,7 @@ void SaplingBackingStore::getTreeMetadataBatch(
   for (auto& request : requests) {
     raw_requests.push_back(
         sapling::Request{
+            request.oid.rustNode(),
             request.oid.rustData(),
             request.cause,
         });
@@ -946,6 +948,7 @@ void SaplingBackingStore::getBlobMetadataBatch(
   for (auto& request : requests) {
     raw_requests.push_back(
         sapling::Request{
+            request.oid.rustNode(),
             request.oid.rustData(),
             request.cause,
         });
@@ -1507,7 +1510,8 @@ folly::SemiFuture<BackingStore::GetBlobResult> SaplingBackingStore::getBlob(
       .semi();
 }
 
-folly::coro::Task<BackingStore::GetBlobResult> SaplingBackingStore::co_getBlob(
+folly::coro::movable_task<BackingStore::GetBlobResult>
+SaplingBackingStore::co_getBlob(
     const ObjectId& id,
     const ObjectFetchContextPtr& context) {
   DurationScope<EdenStats> scope{stats_, &SaplingBackingStoreStats::getBlob};
@@ -1802,22 +1806,14 @@ SaplingBackingStore::co_getRootTree(
       serverThreadPool_,
       folly::coro::co_invoke(
           [self, commitId, context = context.copy(), watch]()
-              -> folly::coro::Task<GetRootTreeResult> {
+              -> folly::coro::movable_task<GetRootTreeResult> {
             auto manifestNode = self->getManifestNode(commitId);
 
-            if (!manifestNode.has_value()) {
-              throw std::runtime_error(
-                  "Manifest node could not be found for commitId");
-            }
-
             XLOGF(
-                DBG3,
-                "commit {} has manifest node {}",
-                commitId,
-                manifestNode.value());
+                DBG3, "commit {} has manifest node {}", commitId, manifestNode);
 
             auto rootTree = self->importTreeManifestSync(
-                                    *std::move(manifestNode),
+                                    manifestNode,
                                     context,
                                     ObjectFetchContext::ObjectType::RootTree)
                                 .value();
@@ -1831,31 +1827,30 @@ SaplingBackingStore::co_getRootTree(
   co_return std::move(result);
 }
 
-std::optional<Hash20> SaplingBackingStore::getManifestNode(
-    const ObjectId& commitId) {
+Hash20 SaplingBackingStore::getManifestNode(const ObjectId& commitId) {
   auto node = commitId.getBytes();
 
   XLOGF(
       DBG7,
       "Importing manifest node={} from backingstore",
       folly::hexlify(node));
-  try {
-    std::array<uint8_t, 20> manifestId = sapling_backingstore_get_manifest(
-        *store_.get(), rust::Slice<const uint8_t>{node.data(), node.size()});
-    return Hash20(std::move(manifestId));
-  } catch (const rust::Error& error) {
+  auto result = sapling_backingstore_get_manifest(
+      *store_.get(), rust::Slice<const uint8_t>{node.data(), node.size()});
+  if (result.error) {
     XLOGF(
         DBG2,
         "Error while getting manifest node={} from backingstore: {}",
         folly::hexlify(node),
-        error.what());
+        result.error->what());
     errorLogger_.log(
-        EdenErrorInfo::backingStore(error)
+        EdenErrorInfo::backingStore(
+            ErrorArg::fromExceptionWithoutTrace(*result.error))
             .withRepoName(repoName_)
             .withIsDogfoodingHost(dogfoodingHost())
             .withErrorType("manifest_resolution_failure"));
-    return std::nullopt;
+    throw std::move(*result.error);
   }
+  return Hash20(std::move(result.manifest));
 }
 
 folly::Try<TreePtr> SaplingBackingStore::importTreeManifestSync(
@@ -1993,8 +1988,8 @@ folly::SemiFuture<folly::Unit> SaplingBackingStore::prefetchBlobs(
     const ObjectFetchContextPtr& context) {
   // NOLINTNEXTLINE(facebook-folly-coro-return-captures-local-var)
   return folly::coro::co_invoke(
-             [self = shared_from_this()](
-                 auto ids, auto context) -> folly::coro::Task<folly::Unit> {
+             [self = shared_from_this()](auto ids, auto context)
+                 -> folly::coro::movable_task<folly::Unit> {
                co_return co_await self->co_prefetchBlobs(
                    std::move(ids), std::move(context));
              },
@@ -2105,6 +2100,7 @@ sapling::BatchFetchStats SaplingBackingStore::nativeGetBlobBatch(
   for (auto& request : requests) {
     raw_requests.push_back(
         sapling::Request{
+            request.oid.rustNode(),
             request.oid.rustData(),
             request.cause,
         });
@@ -2146,7 +2142,7 @@ SaplingBackingStore::co_getPathAcls(
       self->serverThreadPool_,
       folly::coro::co_invoke(
           [self, rootId = rootId, paths = std::vector<std::string>(paths)]()
-              -> folly::coro::Task<
+              -> folly::coro::movable_task<
                   std::vector<folly::Try<std::vector<EntryAcl>>>> {
             rust::Vec<rust::String> rustPaths;
             rustPaths.reserve(paths.size());
@@ -2447,13 +2443,12 @@ int64_t SaplingBackingStore::dropAllPendingRequestsFromQueue() {
 }
 
 ObjectId SaplingBackingStore::stripObjectId(const ObjectId& id) const {
-  if (id.getBytes().size() < 21) {
+  if (!SlOid::hasValidType(id)) {
     // An empty id has nothing to strip.
     return id;
   }
-  // Strip the path from the object id.
-  // TODO(muirdm): replace with SlOid once I land D87098195.
-  return ObjectId{id.getBytes().subpiece(0, 21)};
+  // Strip the metadata and the path from the object id.
+  return SlOid::nodeOnly(id);
 }
 
 void SaplingBackingStore::flush() {

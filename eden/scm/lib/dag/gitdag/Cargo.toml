@@ -14,7 +14,7 @@ exclude = ["BUCK"]
 name = "gitdag"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 fs-err = "3.3.2"
 sapling-dag = { version = "0.2.0", path = ".." }
 sapling-format-util = { version = "0.1.0", path = "../../util/format-util" }
@@ -22,4 +22,4 @@ sapling-gitstore = { version = "0.1.0", path = "../../gitstore" }
 sapling-minibytes = { version = "0.2.0", path = "../../minibytes" }
 sapling-nonblocking = { version = "0.2.0", path = "../../nonblocking" }
 sapling-types = { version = "0.1.0", path = "../../types" }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }

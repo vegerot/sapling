@@ -320,6 +320,7 @@ impl Convert for RawHookConfig {
             bypasses,
             options: self.config_json,
             log_only: self.log_only.unwrap_or_default(),
+            prerequisite: self.prerequisite.unwrap_or_default(),
             name: self.name.clone(),
             messages: self.messages.unwrap_or_default(),
             strings: self.config_strings.unwrap_or_default(),
@@ -556,7 +557,7 @@ impl Convert for RawInfinitepushParams {
 
     fn convert(self) -> Result<Self::Output> {
         Ok(InfinitepushParams {
-            allow_writes: self.allow_writes,
+            allow_writes: self.allow_writes.unwrap_or(false),
             namespace: self.namespace_pattern.and_then(|ns| {
                 ComparableRegex::new(ns)
                     .ok()
@@ -751,6 +752,7 @@ impl Convert for RawDerivedDataTypesConfig {
         Ok(DerivedDataTypesConfig {
             types,
             ephemeral_bubbles_disabled_types,
+            frozen_types: HashSet::new(),
             mapping_key_prefixes,
             blame_v2_filesize_limit: blame_filesize_limit,
             blame_v3_filesize_limit: blame_filesize_limit,
@@ -943,7 +945,11 @@ fn check_pipeline_types(
             .types
             .iter()
             .copied()
-            .filter(|ty| !config.is_some_and(|config| config.types.contains(ty)))
+            .filter(|ty| {
+                !config.is_some_and(|config| {
+                    config.types.contains(ty) && !config.frozen_types.contains(ty)
+                })
+            })
             .collect::<Vec<_>>()
     };
     if enabled_config_name == DERIVED_DATA_DEFAULT_CONFIG {
@@ -1414,6 +1420,7 @@ impl Convert for RawCommitGraphConfig {
         Ok(CommitGraphConfig {
             scuba_table: self.scuba_table,
             preloaded_commit_graph_blobstore_key: self.preloaded_commit_graph_blobstore_key,
+            preload: true,
             disable_commit_graph_v2_with_empty_common: self
                 .disable_commit_graph_v2_with_empty_common,
         })
@@ -1494,8 +1501,6 @@ impl Convert for RawShardedService {
             RawShardedService::WALKER_SCRUB_ALL => ShardedService::WalkerScrubAll,
             RawShardedService::WALKER_VALIDATE_ALL => ShardedService::WalkerValidateAll,
             RawShardedService::DERIVED_DATA_TAILER => ShardedService::DerivedDataTailer,
-            RawShardedService::ALIAS_VERIFY => ShardedService::AliasVerify,
-            RawShardedService::DRAFT_COMMIT_DELETION => ShardedService::DraftCommitDeletion,
             RawShardedService::MONONOKE_GIT_SERVER => ShardedService::MononokeGitServer,
             RawShardedService::REPO_METADATA_LOGGER => ShardedService::RepoMetadataLogger,
             RawShardedService::BOOKMARK_SERVICE => ShardedService::BookmarkService,
@@ -1679,6 +1684,7 @@ impl Convert for RawMetadataCacheConfig {
                 .content_refs_update_mode
                 .map(|mode| mode.convert())
                 .transpose()?,
+            tailing: true,
         })
     }
 }
@@ -2126,7 +2132,14 @@ mod tests {
         };
 
         states(S::ENABLED, layout(&["unodes"])).convert()?;
-        for state in [S::DERIVED, S::SHADOW, S::AVAILABLE, S::READABLE, S::OFF] {
+        for state in [
+            S::DERIVED,
+            S::SHADOW,
+            S::AVAILABLE,
+            S::READABLE,
+            S::FROZEN,
+            S::OFF,
+        ] {
             let err = states(state, layout(&["unodes"]))
                 .convert()
                 .expect_err("the default config doesn't derive unodes");

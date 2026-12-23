@@ -893,14 +893,13 @@ void FuseChannel::replyError(
 void FuseChannel::sendReply(
     const FuseTransport& source,
     const fuse_in_header& request,
-    folly::fbvector<iovec>&& vec) const {
+    const fuse_entry_out& entry,
+    const fuse_open_out& open) const {
   fuse_out_header out{};
   out.unique = request.unique;
-  out.error = 0;
-
-  vec.insert(vec.begin(), make_iovec(out));
-
-  sendRawReply(source, vec.data(), vec.size());
+  std::array<iovec, 3> iov{
+      make_iovec(out), make_iovec(entry), make_iovec(open)};
+  sendRawReply(source, iov.data(), iov.size());
 }
 
 void FuseChannel::sendReply(
@@ -1004,7 +1003,8 @@ FuseChannel::FuseChannel(
     bool ioUringSkipSelfWakeup,
     bool ioUringPreCreateQueues,
     size_t numInvalidationThreads,
-    std::chrono::nanoseconds busyPoll)
+    std::chrono::nanoseconds busyPoll,
+    bool atomicRequestCount)
     : privHelper_{privHelper},
       // Pre-allocate based on configured max_pages so the buffer can handle
       // the larger requests we'll negotiate during FUSE_INIT. This is
@@ -1028,7 +1028,11 @@ FuseChannel::FuseChannel(
       requireUtf8Path_{requireUtf8Path},
       maximumBackgroundRequests_{maximumBackgroundRequests},
       maximumInFlightRequests_{maximumInFlightRequests},
-      highFuseRequestsLogInterval_{highFuseRequestsLogInterval},
+      highFuseRequestsLogLimiter_{
+          1,
+          std::chrono::duration_cast<
+              folly::logging::IntervalRateLimiter::clock::duration>(
+              highFuseRequestsLogInterval)},
       longRunningFSRequestThreshold_{longRunningFSRequestThreshold},
       useWriteBackCache_{useWriteBackCache},
       fuseBdiReadAheadKb_{fuseBdiReadAheadKb},
@@ -1041,6 +1045,7 @@ FuseChannel::FuseChannel(
       ioUringSkipSelfWakeup_{ioUringSkipSelfWakeup},
       ioUringPreCreateQueues_{ioUringPreCreateQueues},
       busyPoll_{busyPoll},
+      atomicRequestCount_{atomicRequestCount},
       fuseDevice_(std::move(fuseDevice)),
       transport_(std::make_unique<DevFuseTransport>()),
       transportName_{transport_->getName()},
@@ -1333,13 +1338,18 @@ void FuseChannel::destroy() {
     thread.join();
   }
 
-  // Check to see if there are still outstanding requests.
-  // If so, delay actual deletion of the FuseChannel object until the
-  // last request completes.
+  // Delete now unless requests are still outstanding, in which case the last of
+  // them deletes the FuseChannel. No workers remain after joining, even if
+  // initialization failed before starting the full worker pool, so release any
+  // token they did not release.
   bool allDone = false;
   {
     auto state = state_.wlock();
-    if (state->pendingRequests == 0) {
+    if (atomicRequestCount_
+            ? outstanding_.load(std::memory_order_acquire) == 0 ||
+                (!std::exchange(state->workersStopped, true) &&
+                 outstanding_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            : state->pendingRequests == 0) {
       allDone = true;
     } else {
       state->destroyPending = true;
@@ -1609,27 +1619,132 @@ void FuseChannel::recordRequestFinish(
   }
 }
 
+void FuseChannel::replyIfClaimedButUnsent(
+    FuseRequestContext& request) noexcept {
+  auto inode = request.unsentClaimedReply();
+  if (!inode) {
+    return;
+  }
+  XLOGF(
+      ERR, "FUSE handler failed after claiming its reply for inode {}", *inode);
+  try {
+    // The kernel never learns the inode, so it will not forget the reference
+    // the handler took for the reply; drop it here.
+    dispatcher_->forget(InodeNumber{*inode}, 1);
+  } catch (...) {
+    XLOGF(
+        ERR,
+        "failed to release FUSE reference for inode {}: {}",
+        *inode,
+        folly::exceptionStr(std::current_exception()));
+  }
+  try {
+    request.replyError(EIO);
+  } catch (...) {
+    XLOGF(
+        DBG3,
+        "failed to reply to FUSE request: {}",
+        folly::exceptionStr(std::current_exception()));
+  }
+}
+
+void FuseChannel::completeRequest(
+    std::shared_ptr<FuseRequestContext> request,
+    uint64_t requestId,
+    const fuse_in_header& header,
+    const folly::Try<folly::Unit>& outcome) {
+  // Initializing thread-local stats can allocate. Accounting must never
+  // prevent the owner from replying and draining the request.
+  try {
+    const auto* handler = lookupFuseHandlerEntry(header.opcode);
+    auto counter = outcome.hasException() ? handler->countFailure
+                                          : handler->countSuccessful;
+    if (counter) {
+      getStats()->increment(counter);
+    }
+  } catch (...) {
+    XLOG(DBG3, "failed to count FUSE request outcome");
+  }
+  if (outcome.hasException()) {
+    try {
+      request->handleError(outcome.exception(), notifier_.get());
+    } catch (...) {
+      XLOGF(
+          DBG3,
+          "failed to handle FUSE error: {}",
+          folly::exceptionStr(std::current_exception()));
+    }
+  }
+  replyIfClaimedButUnsent(*request);
+
+  // Keep the permit through finishRequest(), which can delete the channel.
+  // The losing continuation may retain the request long after the reply.
+  auto permit = request->takeDeferredPermit();
+  auto result = request->getResult();
+  request.reset();
+  finishRequest(requestId, header, result);
+}
+
 void FuseChannel::finishRequest(
     uint64_t requestId,
     const fuse_in_header& header,
     const std::optional<int64_t>& result) {
   recordRequestFinish(requestId, header, result);
 
-  // We may be complete; check to see if all requests are
-  // done and whether there are any threads remaining.
-  auto state = state_.wlock();
-  XCHECK_NE(state->pendingRequests, 0u) << "pendingRequests double decrement";
-  if (--state->pendingRequests == 0) {
-    // If workers are still running, wake transport-specific waits
-    // so they can observe that shutdown has fully drained. If they
-    // already stopped, completing the final request completes the
-    // session immediately.
-    if (state->stopReason != StopReason::RUNNING &&
-        state->stoppedThreads != effectiveWorkerThreadCount_) {
+  if (atomicRequestCount_) {
+    // While another request, or the workers' token, will still be counted
+    // after this one, nothing can complete the session, so no lock is needed.
+    auto outstanding = outstanding_.load(std::memory_order_acquire);
+    while (outstanding > 2) {
+      if (outstanding_.compare_exchange_weak(
+              outstanding, outstanding - 1, std::memory_order_acq_rel)) {
+        return;
+      }
+    }
+
+    // This may be the last request. Every transition of outstanding_ to zero
+    // happens under this lock, where the workers' token is also released, and
+    // either completes the session or deletes the channel. So exactly one
+    // thread completes the session, and destroy() can read a zero count under
+    // the lock as a completed session.
+    auto state = state_.wlock();
+    auto previous = outstanding_.fetch_sub(1, std::memory_order_acq_rel);
+    XCHECK_NE(previous, 0u) << "outstanding request count double decrement";
+    if (previous == 1) {
+      if (state->stoppedThreads == effectiveWorkerThreadCount_) {
+        // The workers have stopped and this was the last request.
+        sessionComplete(std::move(state));
+      } else {
+        // destroy() released the workers' token because initialization never
+        // started the full worker pool: there is no session to complete.
+        XCHECK(state->destroyPending);
+        state.unlock();
+        delete this;
+      }
+    } else if (
+        previous == 2 && state->stopReason != StopReason::RUNNING &&
+        !state->workersStopped) {
+      // No requests are left while workers still run: wake transport-specific
+      // waits so they can observe that shutdown has fully drained.
       requestTransportStopWakeup();
     }
-    if (state->stoppedThreads == effectiveWorkerThreadCount_) {
-      sessionComplete(std::move(state));
+  } else {
+    // We may be complete; check to see if all requests are
+    // done and whether there are any threads remaining.
+    auto state = state_.wlock();
+    XCHECK_NE(state->pendingRequests, 0u) << "pendingRequests double decrement";
+    if (--state->pendingRequests == 0) {
+      // If workers are still running, wake transport-specific waits
+      // so they can observe that shutdown has fully drained. If they
+      // already stopped, completing the final request completes the
+      // session immediately.
+      if (state->stopReason != StopReason::RUNNING &&
+          state->stoppedThreads != effectiveWorkerThreadCount_) {
+        requestTransportStopWakeup();
+      }
+      if (state->stoppedThreads == effectiveWorkerThreadCount_) {
+        sessionComplete(std::move(state));
+      }
     }
   }
 }
@@ -1798,9 +1913,17 @@ void FuseChannel::fuseWorkerThread() noexcept {
     // but there are still outstanding requests we will invoke
     // sessionComplete() when we process the final stage of the request
     // processing for the last request.
-    if (state->stoppedThreads == effectiveWorkerThreadCount_ &&
-        state->pendingRequests == 0) {
-      sessionComplete(std::move(state));
+    if (state->stoppedThreads == effectiveWorkerThreadCount_) {
+      if (atomicRequestCount_) {
+        state->workersStopped = true;
+        if (outstanding_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          sessionComplete(std::move(state));
+        }
+      } else {
+        if (state->pendingRequests == 0) {
+          sessionComplete(std::move(state));
+        }
+      }
     }
   }
 }
@@ -2342,10 +2465,7 @@ void FuseChannel::dispatchRequest(
         const auto now = std::chrono::steady_clock::now();
         recordRequestStart(requestId, header, now);
 
-        // Acquire a RequestPermit before executing the FUSE request. This
-        // function will block if there are too many inflight requests. This
-        // needs to be captured in the ensure block to ensure the permit is
-        // only destroyed after the request has finished
+        // Block until there is capacity and hold the permit until completion.
         auto requestPermit = acquireFsRequestPermit();
 
         // This is a shared_ptr because, due to timeouts, the internal request
@@ -2353,25 +2473,27 @@ void FuseChannel::dispatchRequest(
         // in both. I'm sure this could be improved with some cleverness.
         auto request =
             std::make_shared<FuseRequestContext>(this, source, header);
+        request->getFsObjectFetchContext().setRequestInfo(
+            dispatcher_->getMountRequestInfo());
 
-        auto should_log = false;
-        {
+        size_t pendingRequests;
+        if (atomicRequestCount_) {
+          // Requests are dispatched only by worker threads, so the workers'
+          // token is still counted: the previous count is the number of
+          // requests including this one.
+          pendingRequests =
+              outstanding_.fetch_add(1, std::memory_order_acq_rel);
+        } else {
           auto state = state_.wlock();
-          ++state->pendingRequests;
-
-          // TODO(helsel): Use the rate limiter to log when the maximum number
-          // of inflight requests are hit instead of keeping track of pending
-          // requests separately.
-          if (maximumInFlightRequests_ > 0 &&
-              state->pendingRequests == maximumInFlightRequests_ &&
-              now >= state->lastHighFuseRequestsLog_ +
-                      highFuseRequestsLogInterval_) {
-            should_log = true;
-            state->lastHighFuseRequestsLog_ = now;
-          }
+          pendingRequests = ++state->pendingRequests;
         }
 
-        if (should_log && this->edenFsEventsLogger_) {
+        // TODO(helsel): Use the rate limiter to log when the maximum number
+        // of inflight requests are hit instead of keeping track of pending
+        // requests separately.
+        if (maximumInFlightRequests_ > 0 &&
+            pendingRequests >= maximumInFlightRequests_ &&
+            highFuseRequestsLogLimiter_.check() && this->edenFsEventsLogger_) {
           this->edenFsEventsLogger_->logEvent(ManyLiveFsChannelRequests{});
         }
 
@@ -2420,50 +2542,37 @@ void FuseChannel::dispatchRequest(
           // through the folly::Future chain the deferred path needs for its
           // executor hop and timeout. The request permit is released when it
           // goes out of scope below, after the request has finished.
-          try {
-            request->handleResult(
-                std::move(fut).getTry(),
-                notifier_.get(),
-                stats,
-                handlerEntry->countSuccessful,
-                handlerEntry->countFailure);
-          } catch (...) {
-            // Replying failed, typically because the kernel already dropped
-            // an interrupted request. handleResult counted the failure
-            // before it replied; the request must still be accounted for
-            // below so the session can drain.
-            XLOGF(
-                DBG3,
-                "failed to reply to FUSE request: {}",
-                folly::exceptionStr(std::current_exception()));
-          }
-          finishRequest(requestId, headerCopy, request->getResult());
+          completeRequest(
+              std::move(request),
+              requestId,
+              headerCopy,
+              std::move(fut).getTry());
         } else {
           incrementDispatchCounter(
               &FuseStats::dispatchDeferred, handlerEntry->dispatchDeferred);
-          request
-              ->catchErrors(
-                  std::move(fut)
-                      .semi()
-                      .via(threadPool_.get())
-                      .ensure([request] {})
-                      .within(requestTimeout_),
-                  notifier_.get(),
-                  stats.copy(),
-                  handlerEntry->countSuccessful,
-                  handlerEntry->countFailure)
-              .ensure([this,
-                       request,
-                       requestId,
-                       headerCopy,
-                       requestPermit = std::move(requestPermit)]() mutable {
-                // finishRequest() deletes this channel when it completes the
-                // last request of a destroyed session, and the request's
-                // RequestContext records into the channel's ProcessAccessLog
-                // when it is destroyed, so it has to go first.
-                auto result = request->getResult();
-                request.reset();
-                finishRequest(requestId, headerCopy, result);
+          request->setDeferredPermit(std::move(requestPermit));
+          // The handler's actual outcome can arrive after within() timed out.
+          // Only the reply owner may touch the channel: completing the last
+          // request can delete it before the other continuation runs.
+          std::move(fut)
+              .semi()
+              .via(threadPool_.get())
+              .thenTry([this, request, requestId, headerCopy](
+                           folly::Try<folly::Unit>&& outcome) mutable {
+                if (request->handlerClaimedReply()) {
+                  completeRequest(
+                      std::move(request), requestId, headerCopy, outcome);
+                }
+                return folly::makeFuture(std::move(outcome));
+              })
+              .within(requestTimeout_)
+              .thenTryInline([this, request, requestId, headerCopy](
+                                 folly::Try<folly::Unit>&& outcome) mutable {
+                if (!request->handlerClaimedReply() &&
+                    request->claimErrorReply()) {
+                  completeRequest(
+                      std::move(request), requestId, headerCopy, outcome);
+                }
               });
         }
         break;
@@ -3086,19 +3195,9 @@ ImmediateFuture<folly::Unit> FuseChannel::fuseCreate(
           create->flags,
           request.getObjectFetchContext())
       .thenValue([&request](fuse_entry_out entry) {
-        fuse_open_out out = {};
-        out.open_flags |= FOPEN_KEEP_CACHE;
-
-        XLOGF(DBG7, "CREATE fh={} flags={}", out.fh, out.open_flags);
-
-        folly::fbvector<iovec> vec;
-
-        // 3 to avoid realloc when sendReply prepends a header to the iovec
-        vec.reserve(3);
-        vec.push_back(make_iovec(entry));
-        vec.push_back(make_iovec(out));
-
-        request.sendReplyWithInode(entry.nodeid, std::move(vec));
+        fuse_open_out out{};
+        out.open_flags = FOPEN_KEEP_CACHE;
+        request.sendReplyWithInode(entry.nodeid, entry, out);
       });
 }
 

@@ -8,12 +8,12 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
-byteorder = "1.5"
+anyhow = "1.0.105"
+byteorder = "1.5.1"
 edenfs-error = { version = "0.1.0", path = "../edenfs-error" }
-regex = "1.13.1"
-sysinfo = "0.40.1"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+regex = "1.13.2"
+sysinfo = "0.40.5"
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 csv = "1.4.0"

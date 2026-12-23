@@ -36,6 +36,7 @@ use clap::ArgMatches;
 use clap::Error as ClapError;
 use clap::FromArgMatches;
 use context::CoreContext;
+use environment::BookmarkCacheKind;
 use environment::MononokeEnvironment;
 use facet::AsyncBuildable;
 use fbinit::FacebookInit;
@@ -56,8 +57,10 @@ use mononoke_configs::MononokeConfigs;
 #[allow(unused)]
 use mononoke_macros::mononoke;
 use mononoke_types::RepositoryId;
+use permission_checker::AclFileReloader;
 use redactedblobstore::RedactedBlobstoreConfig;
 use redactedblobstore::RedactionConfigBlobstore;
+use redactedblobstore::RedactionState;
 use repo_blobstore::RepoBlobstore;
 use repo_factory::RepoFactory;
 use repo_factory::RepoFactoryBuilder;
@@ -65,7 +68,10 @@ use repos::MononokeService;
 use running::ShutdownGracePeriod;
 use running::run_until_terminated;
 use scuba_ext::MononokeScubaSampleBuilder;
+use serde_json::json;
 use services::Fb303Service;
+use sha2::Digest;
+use sha2::Sha256;
 use sql_ext::facebook::MysqlOptions;
 use stats::prelude::*;
 #[cfg(not(test))]
@@ -84,6 +90,12 @@ use crate::args::MultiRepoArgs;
 use crate::args::RepoArg;
 use crate::args::RepoBlobstoreArgs;
 use crate::args::SourceAndTargetRepoArgs;
+use crate::args::WarmBookmarksCacheExtension;
+use crate::builder::JustKnobsReloader;
+use crate::debug_socket;
+use crate::debug_socket::DebugCommands;
+use crate::debug_socket::DebugRegistration;
+use crate::debug_socket::ReloadError;
 use crate::extension::AppExtension;
 use crate::extension::AppExtensionArgsBox;
 use crate::extension::BoxedAppExtensionArgs;
@@ -108,6 +120,11 @@ pub struct MononokeApp {
     configs: Arc<MononokeConfigs>,
     repo_factory: Arc<RepoFactory>,
     quiescing: Arc<AtomicBool>,
+    debug_commands: DebugCommands,
+    /// Whether `--debug-socket` serves `debug_commands`.
+    serves_debug_commands: bool,
+    /// Keeps the reloads the app serves itself registered.
+    reloads: Vec<DebugRegistration>,
 }
 
 impl BaseApp for MononokeApp {
@@ -146,6 +163,9 @@ impl MononokeApp {
             configs,
             repo_factory,
             quiescing: Arc::new(AtomicBool::new(false)),
+            debug_commands: DebugCommands::default(),
+            serves_debug_commands: false,
+            reloads: Vec::new(),
         })
     }
 
@@ -162,6 +182,88 @@ impl MononokeApp {
             "Extension {} arguments not found (was it registered with MononokeApp?)",
             std::any::type_name::<Ext>(),
         ))
+    }
+
+    /// The debug commands this app serves on `--debug-socket`. Components
+    /// extend them by registering reloads.
+    pub fn debug_commands(&self) -> &DebugCommands {
+        &self.debug_commands
+    }
+
+    /// Serves this app's debug commands on a Unix domain socket at `path`.
+    pub(crate) fn serve_debug_commands(&mut self, path: &Path) -> Result<()> {
+        debug_socket::serve(path, self.debug_commands.clone(), &self.env.runtime)?;
+        self.serves_debug_commands = true;
+        Ok(())
+    }
+
+    /// Serves the `acls` reload, which re-reads the ACL file and reports the
+    /// hash of the content in use, for the life of the app.
+    pub(crate) fn serve_acl_reload(&mut self, reloader: AclFileReloader) -> Result<()> {
+        let reloader = Arc::new(reloader);
+        let reload = self.debug_commands.register_reload("acls", move || {
+            let reloader = reloader.clone();
+            async move {
+                let state = mononoke::spawn_blocking(move || reloader.reload())
+                    .await
+                    .context("The ACL file reload stopped")?;
+                let hash = json!({ "hash": state.hash });
+                match state.rejected {
+                    None => Ok(hash),
+                    Some(error) => Err(ReloadError::with_state(error, hash)),
+                }
+            }
+        })?;
+        self.reloads.push(reload);
+        Ok(())
+    }
+
+    /// Serves the `knobs` reload, which re-reads the JustKnobs config and
+    /// reports the hash of the version it applied, for the life of the app.
+    pub(crate) fn serve_knobs_reload(&mut self, reloader: JustKnobsReloader) -> Result<()> {
+        let reloader = Arc::new(reloader);
+        let reload = self.debug_commands.register_reload("knobs", move || {
+            let reloader = reloader.clone();
+            async move {
+                let hash = mononoke::spawn_blocking(move || reloader.reload())
+                    .await
+                    .context("The JustKnobs reload stopped")??;
+                Ok(json!({ "hash": hash }))
+            }
+        })?;
+        self.reloads.push(reload);
+        Ok(())
+    }
+
+    /// Serves the `redaction` reload, which re-reads the redaction sets and
+    /// reports the hash of the version in use, for the life of the app, when
+    /// redaction is enabled and its sets come from the config store.
+    pub(crate) fn serve_redaction_reload(&mut self) -> Result<()> {
+        if self.env.redaction_disabled {
+            return Ok(());
+        }
+        let Some(redaction_config) = self.repo_configs().common.redaction_config.clone() else {
+            return Ok(());
+        };
+        let location = redaction_config.redaction_sets_location;
+        let repo_factory = self.repo_factory.clone();
+        let config_store = self.env.config_store.clone();
+        let reload = self.debug_commands.register_reload("redaction", move || {
+            reload_redaction(repo_factory.clone(), config_store.clone(), location.clone())
+        })?;
+        self.reloads.push(reload);
+        Ok(())
+    }
+
+    /// Serves the `bookmarks` reload for the life of the app.
+    pub(crate) fn serve_bookmarks_reload(&mut self) -> Result<()> {
+        let cache_kind = self.env.bookmark_cache_options.cache_kind.clone();
+        let can_disable = self.extension_args::<WarmBookmarksCacheExtension>().is_ok();
+        let reload = self.debug_commands.register_reload("bookmarks", move || {
+            std::future::ready(reload_bookmarks(&cache_kind, can_disable))
+        })?;
+        self.reloads.push(reload);
+        Ok(())
     }
 
     /// Start the monitoring server for the provided service.
@@ -930,7 +1032,7 @@ impl MononokeApp {
             ManagedRepos::Named(names) => names.iter().cloned().collect(),
         };
         let start = Instant::now();
-        let repos_mgr = MononokeReposManager::new_with_redaction_disabled(
+        let mut repos_mgr = MononokeReposManager::new_with_redaction_disabled(
             self.configs.clone(),
             self.repo_factory().clone(),
             service,
@@ -939,6 +1041,11 @@ impl MononokeApp {
             managed,
         )
         .await?;
+        if self.serves_debug_commands
+            && let Err(e) = repos_mgr.serve_config_reload(&self.debug_commands)
+        {
+            warn!("Cannot serve the repo config reload on the debug socket: {e:#}");
+        }
         info!(
             "All repos initialized. It took: {} seconds",
             start.elapsed().as_secs()
@@ -1150,6 +1257,112 @@ impl MononokeApp {
         }
         Ok(())
     }
+}
+
+/// Reloads bookmarks, which repos read straight from the bookmarks store unless
+/// a warm bookmarks cache is enabled. Waiting for one to catch up is not
+/// supported, so the reload fails when one is.
+/// `can_disable`: the binary takes `--disable-bookmark-cache-warming`.
+fn reload_bookmarks(
+    cache_kind: &BookmarkCacheKind,
+    can_disable: bool,
+) -> Result<serde_json::Value, ReloadError> {
+    let cache = match cache_kind {
+        BookmarkCacheKind::Disabled => return Ok(json!({ "cache": "disabled" })),
+        BookmarkCacheKind::Local => "local",
+        BookmarkCacheKind::Remote(_) => "remote",
+    };
+    let error = anyhow!("Waiting for a {cache} warm bookmarks cache to catch up is not supported");
+    let error = if can_disable {
+        error.context("Disable the cache with --disable-bookmark-cache-warming")
+    } else {
+        error
+    };
+    Err(ReloadError::with_state(error, json!({ "cache": cache })))
+}
+
+/// How many metadata databases' redaction data are reloaded at once.
+const REDACTION_RELOAD_CONCURRENCY: usize = 10;
+
+/// Re-reads the redaction sets at `location`, and reloads the redaction data
+/// of every metadata database loaded so far. Reports the hash of the version in
+/// use, with the number of redacted keys when redaction data is loaded; before
+/// any is, the hash is that of the version a repo built now would load.
+async fn reload_redaction(
+    repo_factory: Arc<RepoFactory>,
+    config_store: ConfigStore,
+    location: String,
+) -> Result<serde_json::Value, ReloadError> {
+    mononoke::spawn_blocking({
+        let config_store = config_store.clone();
+        move || config_store.force_update_configs()
+    })
+    .await
+    .context("Failed to re-read the redaction sets")?;
+
+    let loaded = repo_factory.loaded_redacted_blobs();
+    if loaded.is_empty() {
+        let hash = mononoke::spawn_blocking(move || redaction_sets_hash(&config_store, &location))
+            .await
+            .context("Failed to read the redaction sets")??;
+        return Ok(json!({ "hash": hash }));
+    }
+
+    let (results, states): (Vec<Result<()>>, Vec<_>) = stream::iter(loaded)
+        .map(|redacted| async move { (redacted.reload_now().await, redacted.state()) })
+        .buffered(REDACTION_RELOAD_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .unzip();
+    let report = |state: Option<&RedactionState>| {
+        state.map_or(
+            serde_json::Value::Null,
+            |state| json!({ "hash": state.hash, "keys": state.keys }),
+        )
+    };
+    let total = results.len();
+    let errors: Vec<anyhow::Error> = results.into_iter().filter_map(Result::err).collect();
+    // Redaction data from the config store always has a version to report.
+    let Some(in_use) = states.into_iter().collect::<Option<Vec<RedactionState>>>() else {
+        return Err(anyhow!("Redaction data in use has no version to report").into());
+    };
+    // One state when every database uses the same data; each database's
+    // otherwise, as databases whose reload succeeded switch at once.
+    let state = match in_use.first() {
+        Some(first) if in_use.iter().all(|other| other == first) => report(Some(first)),
+        _ => json!({
+            "databases": in_use.iter().map(|state| report(Some(state))).collect::<Vec<_>>()
+        }),
+    };
+    if let Some(error) = errors.first() {
+        return Err(ReloadError::with_state(
+            anyhow!(
+                "Failed to load the redaction sets for {} of {total} metadata databases, \
+                 which keep their previous ones: {error:#}",
+                errors.len()
+            ),
+            state,
+        ));
+    }
+    if state.get("databases").is_some() {
+        return Err(ReloadError::with_state(
+            anyhow!("Metadata databases use different redaction data"),
+            state,
+        ));
+    }
+    Ok(state)
+}
+
+/// The SHA-256, in hex, of the version of the config at `location`. Blocks on
+/// file I/O.
+fn redaction_sets_hash(config_store: &ConfigStore, location: &str) -> Result<String> {
+    let (_, version) = config_store
+        .get_raw_config_handle(location.to_owned())
+        .with_context(|| format!("Failed to read the redaction sets at {location}"))?
+        .get_with_version();
+    let version = version.context("Configs read from a config store have a version")?;
+    Ok(hex::encode(Sha256::digest(version.version.as_bytes())))
 }
 
 /// Parse failures that must block startup: repos this task serves at boot

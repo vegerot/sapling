@@ -5,6 +5,8 @@
  * GNU General Public License version 2.
  */
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
@@ -15,6 +17,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
@@ -46,6 +49,7 @@ use futures::stream;
 use futures::stream::StreamExt;
 use futures::stream::TryStreamExt;
 use itertools::Itertools;
+use metaconfig_parser::ConfigFor;
 use metaconfig_parser::RepoConfigs;
 use metaconfig_parser::ServiceManifest;
 use metaconfig_parser::SharedGenerations;
@@ -69,13 +73,21 @@ use mononoke_repos::RepoLoader;
 use repo_factory::RepoFactory;
 use repo_factory::RepoFactoryBuilder;
 use repos::RepoSpec;
+use scopeguard::ScopeGuard;
+use serde::Serialize;
+use serde_json::Value;
 use stats::prelude::*;
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
+
+use crate::debug_socket::DebugCommands;
+use crate::debug_socket::DebugRegistration;
+use crate::debug_socket::ReloadError;
 
 /// How many repos are built at once, at startup and per reconcile pass. Repo
 /// construction is CPU-heavy, so this trades startup time against CPU spikes.
@@ -84,8 +96,11 @@ const REPOS_MANAGER_CONCURRENCY: usize = 30;
 define_stats! {
     prefix = "mononoke.app";
     completion_duration_secs: timeseries(Average, Sum, Count),
-    // Repo load failures (config load or facet build) at assignment, via
-    // add_repo or add_repo_for_service.
+    // Failed calls of add_repo or add_repo_for_service, one per call: a config
+    // that does not load, or a build that fails, whether the call started the
+    // build, joined it, or was served a failure held from it, or a repo removed
+    // while it built. Through the Git server's rescue, the same failure also
+    // counts in its repo_added_on_demand_failed.
     add_repo_failed: timeseries(Sum, Count),
     // The same failures for a repo registered unbuilt, when FactoryRepoLoader
     // builds it on its first request. Counted at most once per build attempt,
@@ -141,8 +156,9 @@ define_stats! {
 pub struct MononokeReposManager<Repo> {
     repos: Arc<MononokeRepos<Repo>>,
     configs: Arc<MononokeConfigs>,
-    repo_factory: Arc<RepoFactory>,
     redaction_disabled: bool,
+    // Builds the repos `add_repo` adds, through their slots.
+    assignment_loader: Arc<FactoryRepoLoader<Repo>>,
     // Every repo of the manifest (name -> default identity scheme). Shared
     // with Mononoke<R> (read by list_repos) and with
     // MononokeConfigUpdateReceiver (which rebuilds it on each config update).
@@ -152,6 +168,8 @@ pub struct MononokeReposManager<Repo> {
     reconcile_driver: Arc<ReconcileDriver<Repo>>,
     // Background reconcile loop; aborted on Drop. None without split-loading.
     reconcile_loop_handle: Option<JoinHandle<()>>,
+    // Keeps the `config` reload served while this manager lives.
+    config_reload: Option<DebugRegistration>,
 }
 
 /// The repos a manager serves by itself: those reconcile builds and drops.
@@ -172,13 +190,28 @@ impl ManagedRepos {
     }
 }
 
-/// Whether `service` should defer building this repo until its first request.
+/// Ends the repo's config subscription if the repo is absent, atomically with
+/// adds and removals: never the subscription of a repo added again meanwhile.
+fn unsubscribe_if_absent<R>(repos: &MononokeRepos<R>, configs: &MononokeConfigs, repo_name: &str) {
+    let handle = repos.if_absent(repo_name, || configs.remove_repo_config_handle(repo_name));
+    // Dropped, which ends the subscription, once neither lock is held.
+    drop(handle);
+}
+
+/// Whether `service` defers building this repo until its first request.
 ///
-/// Anything short of an explicit `true` is eager. Lazy is opt-in per repo
-/// rather than a default with exclusions, because a repo slow enough to load
-/// is one worth having resident before a request arrives, and that is exactly
-/// the population an "everything except" default would catch.
-fn lazy_for_service(repo_config: &RepoConfig, service: Option<ShardedService>) -> bool {
+/// A deployment's service view says so in the repo's manifest entry, from the
+/// repo's loading profile, for every task of the service. A tier manifest says
+/// nothing, so the repo's config decides, and only a task under ShardManager
+/// loads lazily. Anything short of an explicit `true` is eager.
+fn lazy_for_service(
+    entry_lazy_loading: Option<bool>,
+    repo_config: &RepoConfig,
+    service: Option<ShardedService>,
+) -> bool {
+    if let Some(lazy) = entry_lazy_loading {
+        return lazy;
+    }
     let Some(lazy_loading_config) = repo_config.lazy_loading_config.as_ref() else {
         return false;
     };
@@ -189,26 +222,48 @@ fn lazy_for_service(repo_config: &RepoConfig, service: Option<ShardedService>) -
     }
 }
 
-/// Builds a repo with `RepoFactory` from its resolved config.
+/// Where a loader's builds come from, which decides what it records about
+/// each build.
+#[derive(Clone, Copy)]
+enum BuildOrigin {
+    /// A repo registered unbuilt, built on its first request.
+    FirstRequest,
+    /// A repo `add_repo` adds as it is assigned.
+    Assignment,
+    /// A repo the manager builds as it starts.
+    Startup,
+}
+
+/// Builds a repo with `RepoFactory` from its resolved config, for one
+/// [`BuildOrigin`].
 ///
-/// Captures no manager on purpose: the collection holding this is itself held
-/// by the manager, so a reference back would be a cycle.
+/// Holds its collection only weakly, as the collection holds it. A build that
+/// ends, completed or dropped, with its repo absent from it ends the
+/// subscription its config read took: removing a repo does not stop its build,
+/// which can read the config, and subscribe, after the removal ended the
+/// subscription.
 ///
-/// Duplicates `add_repo` rather than sharing one body with it, because
-/// `add_repo` also needs the repo id from the resolved config and would have
-/// to resolve it a second time on every eager deep-shard load.
-///
-/// `build_permits` caps concurrent builds from every caller (first requests,
-/// Multi-Repo Land): a ceiling against bursts, not a throttle. Only a build
-/// holds a permit and no build loads another repo, so it cannot deadlock.
-struct FactoryRepoLoader {
+/// `build_permits` caps the builds this loader runs at once, for first
+/// requests and Multi-Repo Land, or for assignments, which include the Git
+/// server's rescue and gitimport: a ceiling against bursts, not a throttle.
+/// Startup takes none, as `build_startup_repos` runs
+/// `REPOS_MANAGER_CONCURRENCY` builds at a time. The first two origins each have
+/// their own, but only for the builds their callers start: a caller that finds
+/// a build in flight joins it, whichever origin started it, so a first request
+/// for a repo whose assignment build waits for a permit waits for that build.
+/// Only a build holds a permit and no build loads another repo, so it cannot
+/// deadlock.
+struct FactoryRepoLoader<Repo> {
     configs: Arc<MononokeConfigs>,
     repo_factory: Arc<RepoFactory>,
     redaction_disabled: bool,
-    build_permits: Arc<Semaphore>,
+    build_permits: Option<Arc<Semaphore>>,
+    repos: Weak<MononokeRepos<Repo>>,
+    origin: BuildOrigin,
 }
 
-impl<Repo> RepoLoader<Repo> for FactoryRepoLoader
+#[async_trait]
+impl<Repo> RepoLoader<Repo> for FactoryRepoLoader<Repo>
 where
     Repo: for<'builder> AsyncBuildable<'builder, RepoFactoryBuilder<'builder>>
         + Send
@@ -220,20 +275,36 @@ where
         let repo_factory = self.repo_factory.clone();
         let redaction_disabled = self.redaction_disabled;
         let build_permits = self.build_permits.clone();
+        let repos = self.repos.clone();
+        let origin = self.origin;
         async move {
-            let _permit = build_permits.acquire_owned().await?;
+            let _unsubscribe = scopeguard::guard((), |()| {
+                if let Some(repos) = repos.upgrade() {
+                    unsubscribe_if_absent(&repos, &configs, &repo_name);
+                }
+            });
+            let _permit = match build_permits {
+                Some(build_permits) => Some(build_permits.acquire_owned().await?),
+                None => None,
+            };
             let start = Instant::now();
             let result: Result<Repo> = async {
+                // Startup builds the repos it was opened for, as it always did,
+                // disabled or not.
+                let allow_disabled_repos = matches!(origin, BuildOrigin::Startup);
                 // A repo can be disabled after its placeholder was registered.
                 ensure!(
-                    !configs.is_disabled(&repo_name),
+                    allow_disabled_repos || !configs.is_disabled(&repo_name),
                     "Repo {repo_name} is disabled"
                 );
                 // get_or_load_repo_config_and_source subscribes the per-repo
                 // ConfigHandle internally.
                 let (mut repo_config, source) =
                     configs.get_or_load_repo_config_and_source(&repo_name)?;
-                ensure!(repo_config.enabled, "Repo {repo_name} is disabled");
+                ensure!(
+                    allow_disabled_repos || repo_config.enabled,
+                    "Repo {repo_name} is disabled"
+                );
                 if redaction_disabled {
                     repo_config.redaction = Redaction::Disabled;
                 }
@@ -245,27 +316,54 @@ where
             .await;
             let elapsed = start.elapsed();
 
-            let mut scuba = repo_factory.env.scuba_sample_builder.clone();
-            scuba
-                .add("repo", repo_name.as_str())
-                .add("repo_build_duration_ms", elapsed.as_millis() as i64);
-            match &result {
-                Ok(_) => {
-                    STATS::lazy_repo_build_duration_ms.add_value(elapsed.as_millis() as i64);
-                    info!(
-                        "Built repo on first request: {} in {:?}",
-                        repo_name, elapsed
-                    );
-                    scuba.log_with_msg("Lazy repo built", None);
+            // Once per build attempt this loader runs, timed from its permit.
+            match origin {
+                BuildOrigin::FirstRequest => {
+                    let mut scuba = repo_factory.env.scuba_sample_builder.clone();
+                    scuba
+                        .add("repo", repo_name.as_str())
+                        .add("repo_build_duration_ms", elapsed.as_millis() as i64);
+                    match &result {
+                        Ok(_) => {
+                            STATS::lazy_repo_build_duration_ms
+                                .add_value(elapsed.as_millis() as i64);
+                            info!(
+                                "Built repo on first request: {} in {:?}",
+                                repo_name, elapsed
+                            );
+                            scuba.log_with_msg("Lazy repo built", None);
+                        }
+                        Err(e) => {
+                            STATS::lazy_repo_build_failed.add_value(1);
+                            scuba.log_with_msg("Lazy repo build failed", format!("{e:#}"));
+                        }
+                    }
                 }
-                Err(e) => {
-                    STATS::lazy_repo_build_failed.add_value(1);
-                    scuba.log_with_msg("Lazy repo build failed", format!("{e:#}"));
-                }
+                // `add_repo` counts its failures itself: one per failed call.
+                BuildOrigin::Assignment => match &result {
+                    Ok(_) => {
+                        STATS::add_repo_build_duration_ms.add_value(elapsed.as_millis() as i64);
+                    }
+                    Err(e) => warn!("Assigned repo {} did not build: {:#}", repo_name, e),
+                },
+                // `build_startup_repos` records startup builds itself.
+                BuildOrigin::Startup => {}
             }
             result
         }
         .boxed()
+    }
+
+    /// A repo the manifest does not list that is found by name, as
+    /// `get_or_load_repo` finds it. A listed repo is served only once the
+    /// manifest or ShardManager adds it.
+    async fn find(&self, repo_name: &str) -> Result<Option<i32>> {
+        Ok(self
+            .configs
+            .find_unlisted_repo(repo_name)
+            .await?
+            .filter(|repo_config| repo_config.enabled)
+            .map(|repo_config| repo_config.repoid.id()))
     }
 }
 
@@ -308,9 +406,9 @@ impl<Repo> MononokeReposManager<Repo> {
     pub(crate) async fn new_with_redaction_disabled<Names>(
         configs: Arc<MononokeConfigs>,
         repo_factory: Arc<RepoFactory>,
-        // Retained for the app.rs open_named_managed_repos API; reconcile derives
-        // deep-sharding from the manifest, so the receiver no longer needs it.
-        _service_name: Option<ShardedService>,
+        // Reconcile derives deep-sharding from the manifest; the service only
+        // picks a killswitch for its reconcile passes.
+        service_name: Option<ShardedService>,
         repo_names: Names,
         redaction_disabled: bool,
         managed: ManagedRepos,
@@ -327,12 +425,31 @@ impl<Repo> MononokeReposManager<Repo> {
         // Read once, so a change needs a restart; floored so 0 cannot block all builds.
         let build_concurrency =
             justknobs::get_as::<usize>(LAZY_REPO_BUILD_CONCURRENCY_KNOB, None).max(1);
-        let repos = Arc::new(MononokeRepos::new_lazy(Arc::new(FactoryRepoLoader {
+        let loader = |origin, build_permits, repos| FactoryRepoLoader {
             configs: configs.clone(),
             repo_factory: repo_factory.clone(),
             redaction_disabled,
-            build_permits: Arc::new(Semaphore::new(build_concurrency)),
-        })));
+            build_permits,
+            origin,
+            repos,
+        };
+        let repos = Arc::new_cyclic(|repos| {
+            MononokeRepos::new_lazy(Arc::new(loader(
+                BuildOrigin::FirstRequest,
+                Some(Arc::new(Semaphore::new(build_concurrency))),
+                repos.clone(),
+            )))
+        });
+        let assignment_loader = Arc::new(loader(
+            BuildOrigin::Assignment,
+            Some(Arc::new(Semaphore::new(build_concurrency))),
+            Arc::downgrade(&repos),
+        ));
+        // Bounded by `REPOS_MANAGER_CONCURRENCY` rather than by the knob, so a
+        // knob set below it does not slow every restart. No collection: its
+        // builds are added only once they all succeed, so a build ending with
+        // its repo absent must keep the subscription it took.
+        let startup_loader = loader(BuildOrigin::Startup, None, Weak::new());
         let repo_names_in_tier = Arc::new(ArcSwap::from_pointee(match configs.manifest() {
             Some(manifest) => repo_names_from_manifest(&manifest),
             // Static configs, which never change.
@@ -340,25 +457,28 @@ impl<Repo> MononokeReposManager<Repo> {
         }));
         let reconcile_driver = Arc::new(ReconcileDriver {
             configs: configs.clone(),
-            repo_factory: repo_factory.clone(),
+            repo_factory,
             repos: repos.clone(),
             redaction_disabled,
-            reconcile_state: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            reconcile_state: Arc::new(ArcSwap::from_pointee(ReconcileState::default())),
             splay_state: Mutex::new(SplayState::default()),
             spec_hash_cache: Arc::new(Mutex::new(HashMap::new())),
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             managed,
+            killswitch: reconcile_killswitch(service_name.as_ref()),
+            config_changes: Arc::new(AtomicU64::new(0)),
         });
         let mut mgr = MononokeReposManager {
             repos,
             configs,
-            repo_factory,
             redaction_disabled,
+            assignment_loader,
             repo_names_in_tier: repo_names_in_tier.clone(),
             reconcile_driver,
             reconcile_loop_handle: None,
+            config_reload: None,
         };
-        mgr.populate_repos(repo_names).await?;
+        mgr.populate_repos(repo_names, &startup_loader).await?;
         let update_receiver = Arc::new(MononokeConfigUpdateReceiver::new(
             repo_names_in_tier,
             Arc::downgrade(&mgr.configs),
@@ -374,6 +494,7 @@ impl<Repo> MononokeReposManager<Repo> {
             let trigger = Arc::new(Notify::new());
             mgr.configs.register_for_update(Arc::new(ReconcileTrigger {
                 notify: trigger.clone(),
+                changes: mgr.reconcile_driver.config_changes.clone(),
             }) as Arc<dyn ConfigUpdateReceiver>);
             mgr.reconcile_loop_handle =
                 Some(spawn_reconcile_loop(mgr.reconcile_driver.clone(), trigger));
@@ -424,30 +545,55 @@ impl<Repo> MononokeReposManager<Repo> {
         Ok((repo_config, source))
     }
 
-    /// Construct and add a new repo to the managed repo collection.
+    /// Add a repo to the managed repo collection, building it through its
+    /// slot unless it is built already, and keep it built.
     pub async fn add_repo(&self, repo_name: &str) -> Result<Arc<Repo>>
     where
-        Repo: for<'builder> AsyncBuildable<'builder, RepoFactoryBuilder<'builder>>,
+        Repo: for<'builder> AsyncBuildable<'builder, RepoFactoryBuilder<'builder>>
+            + Send
+            + Sync
+            + 'static,
     {
+        // A failed or cancelled add that leaves the repo absent ends the
+        // subscription it took.
+        let unsubscribe = scopeguard::guard((), |()| {
+            unsubscribe_if_absent(&self.repos, &self.configs, repo_name)
+        });
         // get_or_load_repo_config_and_source (called via
         // repo_config_and_source) subscribes the per-repo ConfigHandle
         // internally.
         let (repo_config, source) = self
             .enabled_repo_config_and_source(repo_name)
             .inspect_err(|_| STATS::add_repo_failed.add_value(1))?;
-        let repo_id = repo_config.repoid.id();
-        let common_config = self.configs.repo_configs().common.clone();
-        let start = Instant::now();
+        if !justknobs::eval("scm/mononoke:enable_add_repo_through_slot", None, None) {
+            let repo_id = repo_config.repoid.id();
+            let common_config = self.configs.repo_configs().common.clone();
+            let start = Instant::now();
+            let repo = self
+                .assignment_loader
+                .repo_factory
+                .build(repo_name.to_string(), repo_config, common_config, source)
+                .await
+                .inspect_err(|_| STATS::add_repo_failed.add_value(1))?;
+            STATS::add_repo_build_duration_ms.add_value(start.elapsed().as_millis() as i64);
+            self.repos.add(repo_name, repo_id, repo);
+            ScopeGuard::into_inner(unsubscribe);
+            return self
+                .repos
+                .get_by_name(repo_name)
+                .ok_or_else(|| anyhow!("Couldn't retrieve added repo {repo_name}"));
+        }
         let repo = self
-            .repo_factory
-            .build(repo_name.to_string(), repo_config, common_config, source)
+            .repos
+            .add_eager_repo(
+                repo_name,
+                repo_config.repoid.id(),
+                self.assignment_loader.clone(),
+            )
             .await
             .inspect_err(|_| STATS::add_repo_failed.add_value(1))?;
-        STATS::add_repo_build_duration_ms.add_value(start.elapsed().as_millis() as i64);
-        self.repos.add(repo_name, repo_id, repo);
-        self.repos
-            .get_by_name(repo_name)
-            .ok_or_else(|| anyhow!("Couldn't retrieve added repo {repo_name}"))
+        ScopeGuard::into_inner(unsubscribe);
+        Ok(repo)
     }
 
     /// Register a repo as assigned to this service without building it.
@@ -470,6 +616,12 @@ impl<Repo> MononokeReposManager<Repo> {
         Ok(())
     }
 
+    /// Whether the job's manifest says this job loads `repo_name` lazily: only
+    /// a deployment's service view says.
+    fn manifest_lazy_loading(&self, repo_name: &str) -> Option<bool> {
+        self.configs.manifest()?.repo(repo_name)?.lazy_loading
+    }
+
     /// Register a repo that has just been assigned to `service`, building it
     /// now unless its config defers the build to the repo's first request.
     ///
@@ -481,25 +633,31 @@ impl<Repo> MononokeReposManager<Repo> {
         service: Option<ShardedService>,
     ) -> Result<()>
     where
-        Repo: for<'builder> AsyncBuildable<'builder, RepoFactoryBuilder<'builder>>,
+        Repo: for<'builder> AsyncBuildable<'builder, RepoFactoryBuilder<'builder>>
+            + Send
+            + Sync
+            + 'static,
     {
+        let unsubscribe = scopeguard::guard((), |()| {
+            unsubscribe_if_absent(&self.repos, &self.configs, repo_name)
+        });
         let (repo_config, _) = self
             .enabled_repo_config_and_source(repo_name)
             .inspect_err(|_| STATS::add_repo_failed.add_value(1))?;
-        if lazy_for_service(&repo_config, service) {
-            return self
-                .add_lazy_repo(repo_name)
-                .inspect_err(|_| STATS::add_repo_failed.add_value(1));
+        if lazy_for_service(self.manifest_lazy_loading(repo_name), &repo_config, service) {
+            self.add_lazy_repo(repo_name)
+                .inspect_err(|_| STATS::add_repo_failed.add_value(1))?;
+        } else {
+            self.add_repo(repo_name).await?;
         }
-
-        self.add_repo(repo_name).await?;
+        ScopeGuard::into_inner(unsubscribe);
         Ok(())
     }
 
     /// Remove a repo from the managed repo collection.
     pub fn remove_repo(&self, repo_name: &str) {
         self.repos.remove(repo_name);
-        self.configs.remove_repo_config_handle(repo_name);
+        unsubscribe_if_absent(&self.repos, &self.configs, repo_name);
     }
 
     /// The repo, built on this request if it joined the tier after startup.
@@ -535,60 +693,103 @@ impl<Repo> MononokeReposManager<Repo> {
         self.reconcile_driver.pass().await
     }
 
-    async fn populate_repos<Names>(&self, repo_names: Names) -> Result<()>
+    /// Serves the `config` reload on `commands` while this manager lives, if
+    /// it reconciles config changes in the background.
+    pub(crate) fn serve_config_reload(&mut self, commands: &DebugCommands) -> Result<()>
     where
-        Names: IntoIterator<Item = String>,
         Repo: for<'builder> AsyncBuildable<'builder, RepoFactoryBuilder<'builder>>
+            + RepoConfigRef
+            + CommonConfigRef
             + Send
             + Sync
             + 'static,
     {
-        let repo_configs = repo_names
-            .into_iter()
-            .unique()
-            .map(|repo_name| {
-                self.repo_config_and_source(&repo_name)
-                    .map(|(repo_config, source)| (repo_name, repo_config, source))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let total = repo_configs.len();
-        let completed = Arc::new(AtomicUsize::new(0));
-        let repos_input = stream::iter(repo_configs)
-            .map(|(repo_name, repo_config, source)| {
-                let repo_factory = self.repo_factory.clone();
-                let name = repo_name.clone();
-                let common_config = self.configs.repo_configs().common.clone();
-                let repo_id = repo_config.repoid.id();
-                let completed = completed.clone();
-                mononoke::spawn_task(async move {
-                    #[cfg(fbcode_build)]
-                    let start = Instant::now();
-                    info!("Initializing repo: {}", &repo_name);
-                    let repo = repo_factory
-                        .build(name, repo_config, common_config, source)
-                        .await
-                        .with_context(|| format!("Failed to initialize repo '{repo_name}'"))?;
-                    let n = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    info!("Initialized repo: {} ({}/{})", &repo_name, n, total);
-                    #[cfg(fbcode_build)]
-                    let instrument = Instrument_MononokeAppStats::new();
-                    #[cfg(fbcode_build)]
-                    instrument.observe(MononokeAppStats {
-                        repo_name: Some(repo_name.to_string()),
-                        initialization_time_millisecs: Some(start.elapsed().as_millis() as f64),
-                        ..Default::default()
-                    });
-
-                    anyhow::Ok((repo_id, repo_name, repo))
-                })
-            })
-            .buffer_unordered(REPOS_MANAGER_CONCURRENCY)
-            .map(|r| anyhow::Ok(r??))
-            .try_collect::<Vec<_>>()
-            .await?;
-        self.repos.populate(repos_input);
+        if self.reconcile_loop_handle.is_none() {
+            return Ok(());
+        }
+        let driver = self.reconcile_driver.clone();
+        self.config_reload = Some(commands.register_reload("config", move || {
+            let driver = driver.clone();
+            async move { driver.reload().await }
+        })?);
         Ok(())
     }
+
+    async fn populate_repos<Names>(
+        &self,
+        repo_names: Names,
+        startup_loader: &dyn RepoLoader<Repo>,
+    ) -> Result<()>
+    where
+        Names: IntoIterator<Item = String>,
+        Repo: Send + Sync + 'static,
+    {
+        let (lazy_names, eager_names): (Vec<_>, Vec<_>) = repo_names
+            .into_iter()
+            .unique()
+            .partition(|repo_name| self.manifest_lazy_loading(repo_name) == Some(true));
+        self.repos
+            .populate(build_startup_repos(&self.configs, eager_names, startup_loader).await?);
+        // `populate` replaces the collection, so lazy repos join after it.
+        for repo_name in &lazy_names {
+            self.add_lazy_repo(repo_name)?;
+        }
+        Ok(())
+    }
+}
+
+/// Builds the repos a manager starts with, with `loader`. Resolves every config
+/// first, so one that does not resolve fails the startup before any build, then
+/// builds `REPOS_MANAGER_CONCURRENCY` at a time. A build that fails stops the
+/// builds still running.
+async fn build_startup_repos<Repo>(
+    configs: &MononokeConfigs,
+    repo_names: impl IntoIterator<Item = String>,
+    loader: &dyn RepoLoader<Repo>,
+) -> Result<Vec<(i32, String, Repo)>>
+where
+    Repo: Send + 'static,
+{
+    let repo_ids = repo_names
+        .into_iter()
+        .unique()
+        .map(|repo_name| {
+            // Subscribes the per-repo ConfigHandle internally.
+            let (repo_config, _) = configs.get_or_load_repo_config_and_source(&repo_name)?;
+            anyhow::Ok((repo_config.repoid.id(), repo_name))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let total = repo_ids.len();
+    let completed = Arc::new(AtomicUsize::new(0));
+    stream::iter(repo_ids)
+        .map(|(repo_id, repo_name)| {
+            let build = loader.load(repo_name.clone());
+            let completed = completed.clone();
+            AbortOnDropHandle::new(mononoke::spawn_task(async move {
+                #[cfg(fbcode_build)]
+                let start = Instant::now();
+                info!("Initializing repo: {}", &repo_name);
+                let repo = build
+                    .await
+                    .with_context(|| format!("Failed to initialize repo '{repo_name}'"))?;
+                let n = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                info!("Initialized repo: {} ({}/{})", &repo_name, n, total);
+                #[cfg(fbcode_build)]
+                let instrument = Instrument_MononokeAppStats::new();
+                #[cfg(fbcode_build)]
+                instrument.observe(MononokeAppStats {
+                    repo_name: Some(repo_name.to_string()),
+                    initialization_time_millisecs: Some(start.elapsed().as_millis() as f64),
+                    ..Default::default()
+                });
+
+                anyhow::Ok((repo_id, repo_name, repo))
+            }))
+        })
+        .buffer_unordered(REPOS_MANAGER_CONCURRENCY)
+        .map(|r| anyhow::Ok(r??))
+        .try_collect()
+        .await
 }
 
 /// Memoize a per-name hash of an `Arc<T>`. Returns the cached hash only when the
@@ -654,7 +855,7 @@ where
         // A repo the manifest marks disabled is not served, so its spec isn't read.
         Some(false) => return Ok(None),
         Some(true) => configs.get_or_load_repo_config(repo_name),
-        None => match configs.find_unlisted_repo(repo_name).transpose() {
+        None => match configs.find_unlisted_repo(repo_name).await.transpose() {
             Some(repo_config) => repo_config,
             None => return Ok(None),
         },
@@ -730,12 +931,13 @@ struct ReconcileConfigSource {
 }
 
 impl ConfigSource for ReconcileConfigSource {
-    /// The manifest's repos. Reconcile builds and drops only the manager's; any
-    /// other repo loaded on request is kept up to date like a deep-sharded one:
-    /// rebuilt on change and kept when disabled, but dropped when it leaves the
-    /// manifest. Reconcile never builds one.
+    /// The manifest's repos, and the repos found by name that the knob still
+    /// finds. Reconcile builds and drops only the manager's; any other repo
+    /// loaded on request is kept up to date like a deep-sharded one: rebuilt on
+    /// change and kept when disabled, but dropped when it leaves this list.
+    /// Reconcile never builds one.
     fn manifest(&self) -> Vec<ManifestEntry> {
-        self.configs.manifest().map_or_else(Vec::new, |m| {
+        let listed = self.configs.manifest().map_or_else(Vec::new, |m| {
             m.repos()
                 .iter()
                 .map(|e| ManifestEntry {
@@ -743,7 +945,16 @@ impl ConfigSource for ReconcileConfigSource {
                     is_deep_sharded: e.is_deep_sharded || !self.managed.includes(&e.repo_name),
                 })
                 .collect()
-        })
+        });
+        let found = self
+            .configs
+            .found_unlisted_repo_names()
+            .into_iter()
+            .map(|name| ManifestEntry {
+                name,
+                is_deep_sharded: true,
+            });
+        listed.into_iter().chain(found).collect()
     }
 
     fn desired(&self, name: &str) -> Option<DesiredRepo> {
@@ -764,8 +975,9 @@ impl ConfigSource for ReconcileConfigSource {
 }
 
 /// Adapts `MononokeConfigs` + `RepoFactory` + `MononokeRepos` to the
-/// `config_reconcile::RepoManager` trait: builds a repo from its live config
-/// (async), then inserts it under `MononokeRepos`' update lock (sync).
+/// `config_reconcile::RepoManager` trait: builds a repo from its live config,
+/// then installs it only where nothing else holds it (`rebuild_if_present`,
+/// `add_if_absent`).
 struct ReconcileRepoManager<Repo> {
     configs: Arc<MononokeConfigs>,
     repo_factory: Arc<RepoFactory>,
@@ -794,6 +1006,13 @@ where
     }
 
     async fn build_and_apply(&self, name: &str, deep: bool) -> Result<Option<RepoGeneration>> {
+        // Taken before the config is read, so a repo this replaces was built
+        // from a config no newer than the one read below.
+        let serving = self.repos.peek_by_name(name);
+        // Left to build on its first request.
+        if serving.is_none() && (deep || self.repos.contains(name)) {
+            return Ok(None);
+        }
         let (spec, source) = self
             .configs
             .live_repo_spec(name)
@@ -801,7 +1020,14 @@ where
         let spec_hash = spec_hash(&spec)?;
         let shared_gen = self.shared.of_repo(&spec, &self.tier);
         let manifest = self.configs.manifest().context("reconcile: no manifest")?;
-        let mut repo_config = manifest.repo_config(name, Arc::unwrap_or_clone(spec), &self.tier)?;
+        let mut repo_config = manifest.repo_config(
+            name,
+            Arc::unwrap_or_clone(spec),
+            ConfigFor {
+                tier: self.tier.clone(),
+                service: self.configs.settings_service(),
+            },
+        )?;
         if self.redaction_disabled {
             repo_config.redaction = Redaction::Disabled;
         }
@@ -809,7 +1035,7 @@ where
             spec_hash,
             shared_gen,
         };
-        let unchanged = self.repos.get_by_name(name).is_some_and(|serving| {
+        let unchanged = serving.as_ref().is_some_and(|serving| {
             *serving.repo_config() == repo_config
                 && serving.common_config().repo_settings() == self.shared.common.repo_settings()
         });
@@ -824,24 +1050,29 @@ where
                 self.shared.common.clone(),
                 source,
             );
-            let repo = build_within(name, self.build_timeout, build).await?;
-            // The build (async) is done; the insert below is synchronous and takes
-            // the MononokeRepos update lock internally — no lock across an await.
-            if deep {
-                self.repos
-                    .reload_if_present(repo_id, name.to_string(), repo)
-            } else {
-                self.repos.add(name, repo_id, repo);
-                true
+            let build = build_within(name, self.build_timeout, build);
+            match serving {
+                // Lands only while the slot still serves the repo compared
+                // above: not after ShardManager dropped the repo, nor over a
+                // repo it was assigned again or built again on request with.
+                Some(serving) => self
+                    .repos
+                    .rebuild_if_present(name, &serving, build)
+                    .await?
+                    .is_some(),
+                // Never over a slot registered during the build, such as by a
+                // request-time load.
+                None => self.repos.add_if_absent(name, repo_id, build.await?),
             }
         };
-        // A deep-sharded repo that left this job during the build records nothing.
+        // A repo that left this job, or was registered here, during the build
+        // records nothing.
         Ok(present.then_some(generation))
     }
 
     fn drop_repo(&self, name: &str) {
         self.repos.remove(name);
-        self.configs.remove_repo_config_handle(name);
+        unsubscribe_if_absent(&self.repos, &self.configs, name);
     }
 }
 
@@ -856,7 +1087,7 @@ struct ReconcileDriver<Repo> {
     redaction_disabled: bool,
     // Per-repo reconcile state (loaded generation or last failure), keyed by
     // name. Empty until reconcile runs; driven by the config_reconcile crate.
-    reconcile_state: Arc<ArcSwap<HashMap<String, RepoState>>>,
+    reconcile_state: Arc<ArcSwap<ReconcileState>>,
     // Carried between passes so rebuilds after a shared-config change keep
     // their offsets, and so the loop wakes when the next one is due.
     splay_state: Mutex<SplayState>,
@@ -868,6 +1099,33 @@ struct ReconcileDriver<Repo> {
     reconcile_lock: Arc<tokio::sync::Mutex<()>>,
     // The repos reconcile builds and drops.
     managed: ManagedRepos,
+    // A boolean knob that, while true, makes every pass a no-op, so the
+    // service stops applying config changes without a restart.
+    killswitch: Option<&'static str>,
+    // Config changes applied so far, counted by `ReconcileTrigger`, so a reload
+    // can tell whether one arrived while its pass ran.
+    config_changes: Arc<AtomicU64>,
+}
+
+/// What the last reconcile pass left. Stored as one value so a reader sees
+/// every failed repo with its error.
+#[derive(Default)]
+struct ReconcileState {
+    repos: HashMap<String, RepoState>,
+    /// Why each repo held as failed last failed to build.
+    build_errors: HashMap<String, String>,
+}
+
+/// Stops the LFS server applying repo config changes while it is true.
+const LFS_RECONCILE_KILLSWITCH_KNOB: &str = "scm/mononoke:lfs_server_disable_config_reconcile";
+
+/// The killswitch for `service`'s reconcile passes, for services that have
+/// one.
+fn reconcile_killswitch(service: Option<&ShardedService>) -> Option<&'static str> {
+    match service? {
+        ShardedService::LargeFilesService => Some(LFS_RECONCILE_KILLSWITCH_KNOB),
+        _ => None,
+    }
 }
 
 /// What one reconcile pass leaves for the next about a splayed shared-config change.
@@ -876,6 +1134,17 @@ struct SplayState {
     shared_gens_seen: SharedGensSeen,
     next_due: Option<Instant>,
     deferred: usize,
+}
+
+/// What a reconcile pass does when another is running.
+#[derive(Clone, Copy)]
+enum WhenRunning {
+    /// Skip, as the background loop does. It loses no change to a reload's
+    /// pass: a reload runs another pass if a change arrived while its pass ran.
+    Skip,
+    /// Wait for it, then run, as a reload does: the running pass may have
+    /// started before the change the reload waits for.
+    Wait,
 }
 
 /// Single-flight guard: run `body` under `lock` iff it is free (`try_lock`), else
@@ -904,6 +1173,11 @@ where
     /// One reconciliation pass, shared by the background loop and `reconcile`.
     /// No-op when there is no tier/manifest.
     async fn pass(&self) -> Result<()> {
+        self.pass_unless_running(WhenRunning::Skip).await
+    }
+
+    /// One reconciliation pass, which skips or waits for one already running.
+    async fn pass_unless_running(&self, when_running: WhenRunning) -> Result<()> {
         // Needs a tier + manifest to parse specs and know membership.
         let Some(tier) = self.configs.tier_name().map(str::to_owned) else {
             return Ok(());
@@ -911,13 +1185,17 @@ where
         if self.configs.manifest().is_none() {
             return Ok(());
         }
+        // Read on every pass, so switching it applies without a restart.
+        if let Some(knob) = self.killswitch
+            && justknobs::eval(knob, None, None)
+        {
+            return Ok(());
+        }
 
-        // Single-flight: skip if a pass is already running. The loop is the only
-        // caller today and is sequential, so this can't currently contend; it
-        // keeps the pub reconcile() entry safe if ever driven concurrently. The
-        // tokio Mutex is await-safe, so the guard is held across the whole pass.
-        // A held lock means "skip this pass", which is a success (Ok(())).
-        run_exclusive(&self.reconcile_lock, move || async move {
+        // Single-flight: the loop and a reload can contend, and the loop skips
+        // a pass while another runs. The tokio Mutex is await-safe, so the
+        // guard is held across the whole pass.
+        let body = move || async move {
             // Includes moves a manifest change could not make because the spec
             // was not yet at its new path.
             match self.configs.follow_moved_repo_specs() {
@@ -969,6 +1247,7 @@ where
                 unchanged: AtomicUsize::new(0),
             };
             let current = self.reconcile_state.load_full();
+            let current = &current.repos;
             let splay = Splay {
                 window: Duration::from_secs(justknobs::get_as::<u64>(RELOAD_SPLAY_KNOB, None)),
                 now: Instant::now(),
@@ -982,7 +1261,7 @@ where
             let outcome = match config_reconcile::reconcile(
                 &config,
                 &manager,
-                &current,
+                current,
                 REPOS_MANAGER_CONCURRENCY,
                 splay,
                 shared_gens_seen,
@@ -1033,8 +1312,22 @@ where
                 next_due: outcome.next_due,
                 deferred: outcome.deferred,
             };
-            self.reconcile_state.store(Arc::new(outcome.next_state));
+            let mut build_errors = self.reconcile_state.load().build_errors.clone();
+            build_errors.retain(|name, _| {
+                matches!(outcome.next_state.get(name), Some(RepoState::Failed { .. }))
+            });
+            build_errors.extend(
+                outcome
+                    .failed
+                    .iter()
+                    .map(|(name, e)| (name.clone(), format!("{e:#}"))),
+            );
+            self.reconcile_state.store(Arc::new(ReconcileState {
+                repos: outcome.next_state,
+                build_errors,
+            }));
             self.unload_idle_repos();
+            self.remove_unfound_repos();
 
             // Evict spec-hash cache entries for repos no longer in the manifest.
             // Done here (once per pass) because ConfigSource has no end-of-pass
@@ -1049,23 +1342,31 @@ where
             }
 
             Ok(())
-        })
-        .await
-        .unwrap_or(Ok(()))
+        };
+        match when_running {
+            // A held lock means "skip this pass", which is a success (Ok(())).
+            WhenRunning::Skip => run_exclusive(&self.reconcile_lock, body)
+                .await
+                .unwrap_or(Ok(())),
+            WhenRunning::Wait => {
+                let _guard = self.reconcile_lock.lock().await;
+                body().await
+            }
+        }
     }
 
-    /// Unloads the built deep-sharded repos that nothing has used for their
-    /// idle window. The next request builds them again. Shallow members stay
-    /// built: reconcile builds them back as eager repos.
+    /// Unloads the built deep-sharded repos, and repos the manifest does not
+    /// list, that nothing has used for their idle window. The next request
+    /// builds them again. Shallow members are skipped, so they stay built.
     fn unload_idle_repos(&self) {
         let Some(manifest) = self.configs.manifest() else {
             return;
         };
         let now = Instant::now();
         for name in self.repos.iter_loaded_names() {
-            if !manifest
+            if manifest
                 .repo(&name)
-                .is_some_and(|entry| entry.is_deep_sharded)
+                .is_some_and(|entry| !entry.is_deep_sharded)
             {
                 continue;
             }
@@ -1082,6 +1383,258 @@ where
             let mut scuba = self.repo_factory.env.scuba_sample_builder.clone();
             scuba.add("repo", name.as_str());
             scuba.log_with_msg("Lazy repo unloaded", None);
+        }
+    }
+
+    /// Removes the repos the manifest does not list that are no longer found
+    /// by name ([`MononokeConfigs::found_unlisted_repo_names`]), built or not,
+    /// with their subscriptions: their next request finds nothing instead of
+    /// building them again.
+    fn remove_unfound_repos(&self) {
+        let Some(manifest) = self.configs.manifest() else {
+            return;
+        };
+        // Names before the found list: a request subscribes a repo before it
+        // adds its slot, so a slot listed here is found below unless the repo
+        // went away.
+        let names: Vec<String> = self.repos.iter_names().collect();
+        let found: HashSet<String> = self
+            .configs
+            .found_unlisted_repo_names()
+            .into_iter()
+            .collect();
+        for name in names
+            .iter()
+            .filter(|name| manifest.repo(name).is_none() && !found.contains(*name))
+        {
+            self.repos.remove(name);
+            unsubscribe_if_absent(&self.repos, &self.configs, name);
+            info!("Removed repo no longer found by name: {}", name);
+        }
+    }
+
+    /// Re-reads the configs now, then reconciles until a pass completes with
+    /// no config change arriving while it ran and no splayed rebuild waiting.
+    /// Repos built only on request stay unbuilt, and a repo whose build failed
+    /// is reported, not waited for.
+    async fn reload(&self) -> Result<Value, ReloadError> {
+        if let Some(knob) = self.killswitch
+            && justknobs::eval(knob, None, None)
+        {
+            return Err(anyhow!("Repo config reloading is switched off by {knob}").into());
+        }
+        let rejected = reload_passes(|| self.reload_pass()).await?;
+        let (repos, failed) = self.reloaded_repos();
+        let state = serde_json::to_value(ReloadedRepos { repos })
+            .context("Failed to serialize the repo states")?;
+        let failed =
+            (!failed.is_empty()).then(|| anyhow!("Repos failed to build: {}", failed.join(", ")));
+        match (rejected, failed) {
+            (None, None) => Ok(state),
+            (Some(error), None) | (None, Some(error)) => Err(ReloadError::with_state(error, state)),
+            (Some(rejected), Some(failed)) => Err(ReloadError::with_state(
+                rejected.context(format!("{failed:#}")),
+                state,
+            )),
+        }
+    }
+
+    /// One pass of a reload. Unlike the background loop's, it waits for a
+    /// pass that is running instead of skipping.
+    async fn reload_pass(&self) -> Result<ReloadPass> {
+        // An edit the config watcher rejected is reported once reconcile has
+        // applied the rest.
+        let rejected = self.configs.refresh_now().await.err();
+        let seen = self.config_changes.load(Ordering::SeqCst);
+        if let Err(error) = self.pass_unless_running(WhenRunning::Wait).await {
+            return Err(with_rejections(
+                error,
+                rejected.iter().map(|e| format!("{e:#}")),
+            ));
+        }
+        let next_due = self
+            .splay_state
+            .lock()
+            .expect("splay_state poisoned")
+            .next_due;
+        Ok(ReloadPass {
+            changed: self.config_changes.load(Ordering::SeqCst) != seen,
+            next_due,
+            rejected,
+        })
+    }
+
+    /// Every repo the manifest lists or this manager holds, as reconcile left
+    /// it, and the names of those whose last build failed.
+    fn reloaded_repos(&self) -> (BTreeMap<String, RepoReport>, Vec<String>) {
+        let snapshot = self.reconcile_state.load_full();
+        let (state, build_errors) = (&snapshot.repos, &snapshot.build_errors);
+        let loaded: HashSet<String> = self.repos.iter_loaded_names().collect();
+        let listed: Vec<String> = self.configs.manifest().map_or_else(Vec::new, |manifest| {
+            manifest
+                .repos()
+                .iter()
+                .map(|entry| entry.repo_name.clone())
+                .collect()
+        });
+        let names: BTreeSet<String> = listed
+            .into_iter()
+            .chain(loaded.iter().cloned())
+            .chain(state.keys().cloned())
+            .collect();
+        let repos: BTreeMap<String, RepoReport> = names
+            .into_iter()
+            .map(|name| {
+                let report = match state.get(&name) {
+                    Some(RepoState::Failed { serving, .. }) => RepoReport::Failed {
+                        serving: serving.map(GenerationReport::from),
+                        // Stored with the state by the pass that failed it.
+                        error: build_errors
+                            .get(&name)
+                            .cloned()
+                            .unwrap_or_else(|| "the build failed".to_owned()),
+                    },
+                    loaded_state if loaded.contains(&name) => RepoReport::Built {
+                        generation: match loaded_state {
+                            Some(RepoState::Loaded { generation }) => {
+                                Some(GenerationReport::from(*generation))
+                            }
+                            _ => None,
+                        },
+                    },
+                    _ if self.is_disabled(&name) => RepoReport::Disabled,
+                    _ => RepoReport::NotBuilt,
+                };
+                (name, report)
+            })
+            .collect();
+        let failed = repos
+            .iter()
+            .filter(|(_, report)| matches!(report, RepoReport::Failed { .. }))
+            .map(|(name, _)| name.clone())
+            .collect();
+        (repos, failed)
+    }
+
+    /// Whether the manifest or the repo's spec disables it.
+    fn is_disabled(&self, name: &str) -> bool {
+        self.configs.is_disabled(name)
+            || self
+                .configs
+                .live_repo_spec(name)
+                .is_some_and(|(spec, _)| !spec.enabled)
+    }
+}
+
+/// What one reload pass found.
+struct ReloadPass {
+    /// A config change was applied while the pass ran.
+    changed: bool,
+    /// When the next splayed rebuild is due, if one is waiting.
+    next_due: Option<Instant>,
+    /// Why the config watcher rejected an edit the pass re-read, if it did.
+    rejected: Option<anyhow::Error>,
+}
+
+/// Runs `pass` until one finds that no config change arrived while it ran
+/// and no splayed rebuild is waiting, sleeping until a waiting one is due.
+/// Returns every edit a pass rejected.
+async fn reload_passes<F, Fut>(mut pass: F) -> Result<Option<anyhow::Error>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<ReloadPass>>,
+{
+    // A rejection can show in one pass only, such as a receiver failing on a
+    // manifest that later passes see as applied, so keep each one.
+    let mut rejected: Vec<String> = Vec::new();
+    // Waiting for splayed rebuilds is bounded by the splay window, so only
+    // passes a config change arrived during count towards giving up.
+    let mut changed_passes = 0;
+    while changed_passes < RELOAD_MAX_PASSES {
+        let ReloadPass {
+            changed,
+            next_due,
+            rejected: this_pass,
+        } = pass()
+            .await
+            .map_err(|error| with_rejections(error, rejected.iter().cloned()))?;
+        if let Some(error) = this_pass.map(|e| format!("{e:#}")) {
+            if !rejected.contains(&error) {
+                rejected.push(error);
+            }
+        }
+        match (changed, next_due) {
+            (true, _) => changed_passes += 1,
+            (false, Some(due)) => tokio::time::sleep_until(due.into()).await,
+            (false, None) => {
+                return Ok((!rejected.is_empty()).then(|| anyhow!("{}", rejected.join("; "))));
+            }
+        }
+    }
+    Err(with_rejections(
+        anyhow!("The configs kept changing during {RELOAD_MAX_PASSES} reconcile passes"),
+        rejected.into_iter(),
+    ))
+}
+
+/// How many reconcile passes with a config change arriving during them a
+/// reload runs before it gives up.
+const RELOAD_MAX_PASSES: usize = 20;
+
+/// `error`, noting the edits the config watcher rejected before it, which a
+/// failed pass would otherwise drop.
+fn with_rejections(error: anyhow::Error, rejected: impl Iterator<Item = String>) -> anyhow::Error {
+    let rejected: Vec<String> = rejected.collect();
+    if rejected.is_empty() {
+        return error;
+    }
+    error.context(format!(
+        "Reconcile failed after the config watcher rejected: {}",
+        rejected.join("; ")
+    ))
+}
+
+/// The state a `config` reload reports.
+#[derive(Serialize)]
+struct ReloadedRepos {
+    repos: BTreeMap<String, RepoReport>,
+}
+
+/// A repo as a `config` reload reports it: `{"state": ..., ...}`, with the
+/// generation it serves (as reconcile recorded it at build time) flattened in.
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum RepoReport {
+    /// Built and serving.
+    Built {
+        #[serde(flatten)]
+        generation: Option<GenerationReport>,
+    },
+    /// Disabled, so not served.
+    Disabled,
+    /// Its last build failed; the next pass retries it. A rebuild that
+    /// failed keeps serving the earlier build.
+    Failed {
+        #[serde(flatten)]
+        serving: Option<GenerationReport>,
+        error: String,
+    },
+    /// Not built here: it builds on its first request, or another job serves it.
+    NotBuilt,
+}
+
+/// A generation's hashes in hex.
+#[derive(Debug, Serialize)]
+struct GenerationReport {
+    spec_hash: String,
+    shared_gen: String,
+}
+
+impl From<RepoGeneration> for GenerationReport {
+    fn from(generation: RepoGeneration) -> Self {
+        Self {
+            spec_hash: format!("{:016x}", generation.spec_hash),
+            shared_gen: format!("{:016x}", generation.shared_gen),
         }
     }
 }
@@ -1248,9 +1801,11 @@ where
 }
 
 /// A `ConfigUpdateReceiver` that wakes the reconcile loop on any config change
-/// (bulk or per-repo). `notify_one` coalesces changes into one wake.
+/// (bulk or per-repo), and counts the change for a reload. `notify_one`
+/// coalesces changes into one wake.
 struct ReconcileTrigger {
     notify: Arc<Notify>,
+    changes: Arc<AtomicU64>,
 }
 
 #[async_trait]
@@ -1260,11 +1815,13 @@ impl ConfigUpdateReceiver for ReconcileTrigger {
         _repo_configs: Arc<RepoConfigs>,
         _storage_configs: Arc<StorageConfigs>,
     ) -> Result<()> {
+        self.changes.fetch_add(1, Ordering::SeqCst);
         self.notify.notify_one();
         Ok(())
     }
 
     async fn apply_repo_update(&self, _repo_name: &str, _repo_config: &RepoConfig) -> Result<()> {
+        self.changes.fetch_add(1, Ordering::SeqCst);
         self.notify.notify_one();
         Ok(())
     }

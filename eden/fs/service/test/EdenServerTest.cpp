@@ -22,6 +22,7 @@
 #include <memory>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <folly/CancellationToken.h>
@@ -31,7 +32,7 @@
 #include <folly/io/IOBufQueue.h>
 #include <folly/io/async/AsyncSocket.h>
 #include <folly/io/async/EventBase.h>
-#include <folly/test/TestUtils.h>
+#include <folly/testing/TestUtils.h>
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
 #include <thrift/lib/cpp/transport/TTransportException.h>
@@ -49,12 +50,11 @@
 #include "eden/fs/service/EdenServiceHandler.h"
 #include "eden/fs/service/EdenStateDir.h"
 #include "eden/fs/service/gen-cpp2/EdenServiceAsyncClient.h"
-#include "eden/fs/takeover/TakeoverClient.h"
-#ifdef __linux__
-#include "eden/fs/privhelper/PrivHelper.h"
 #include "eden/fs/store/BackingStore.h"
-#include "eden/fs/store/ObjectFetchContext.h"
+#include "eden/fs/takeover/TakeoverClient.h"
 #include "eden/fs/testharness/FakeBackingStore.h"
+#ifdef __linux__
+#include "eden/fs/store/ObjectFetchContext.h"
 #include "eden/fs/testharness/FakeFuse.h"
 #include "eden/fs/testharness/FakePrivHelper.h"
 #include "eden/fs/testharness/FakeTreeBuilder.h"
@@ -1122,19 +1122,28 @@ class EdenServerMountTest : public ::testing::Test {
     return config;
   }
 
+  std::unique_ptr<CheckoutConfig> prepareFuseMount() {
+    auto config = checkoutConfig();
+    auto* privHelper = dynamic_cast<FakePrivHelper*>(
+        testServer_->getServer().getServerState()->getPrivHelper());
+    privHelper->registerMount(mountPath_, fuse_);
+    return config;
+  }
+
   std::shared_ptr<EdenMount> mountCheckout() {
     auto& server = testServer_->getServer();
-    auto config = checkoutConfig();
-
-    auto* privHelper =
-        dynamic_cast<FakePrivHelper*>(server.getServerState()->getPrivHelper());
-    privHelper->registerMount(mountPath_, fuse_);
+    auto config = prepareFuseMount();
 
     // The mount's ImmediateFuture defers its work until it is driven; run it
     // on the server's pool so the FUSE handshake below can happen meanwhile.
     auto mountFuture = server.mount(std::move(config), /*readOnly=*/false)
                            .semi()
                            .via(server.getServerState()->getThreadPool().get());
+    waitForFuseInit();
+    return std::move(mountFuture).get(10s);
+  }
+
+  void waitForFuseInit() {
     // The mount opens the FUSE device partway through its start; answer the
     // FUSE_INIT it then sends, as the kernel would.
     auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -1146,23 +1155,77 @@ class EdenServerMountTest : public ::testing::Test {
     }
     fuse_->sendInitRequest();
     fuse_->recvResponse();
-    return std::move(mountFuture).get(10s);
   }
 
   const AbsolutePath& mountPath() const {
     return mountPath_;
   }
 
- private:
-  static inline const RootId kCommit{"1"};
-
   std::shared_ptr<FakeBackingStore> backingStore_{
       std::make_shared<FakeBackingStore>()};
+  std::shared_ptr<FakeFuse> fuse_{std::make_shared<FakeFuse>()};
+
+ private:
+  static inline const RootId kCommit{"1"};
   SingleBackingStoreFactory factory_{backingStore_};
   std::unique_ptr<TestServer> testServer_;
   AbsolutePath mountPath_;
-  std::shared_ptr<FakeFuse> fuse_{std::make_shared<FakeFuse>()};
 };
+
+TEST_F(EdenServerMountTest, ClientRequestInfoReachesRootAndFuseRead) {
+  auto& server = testServer().getServer();
+  ScopedServerThread serverThread{server};
+  testServer().waitUntilReady();
+  folly::EventBase clientEventBase;
+  auto socketPath = EdenStateDir{server.getEdenDir()}.getThriftSocketPath();
+  apache::thrift::Client<EdenService> client{
+      apache::thrift::HeaderClientChannel::newChannel(
+          apache::thrift::HeaderClientChannel::WithoutRocketUpgrade{},
+          folly::AsyncSocket::newSocket(
+              &clientEventBase,
+              folly::SocketAddress::makeFromPath(socketPath.view())))};
+  auto config = prepareFuseMount();
+  backingStore_->startRecordingFetchContexts();
+  MountArgument args;
+  args.mountPoint() = mountPath().asString();
+  args.edenClientPath() = config->getClientDirectory().asString();
+  auto& cri = args.cri().ensure();
+  cri.correlator() = "caf-id";
+  cri.entry_point() = "casfs";
+  auto init = std::async(std::launch::async, [this] { waitForFuseInit(); });
+  client.sync_mount(args);
+  init.get();
+
+  auto rootContext = backingStore_->takeLastFetchContext();
+  std::weak_ptr<EdenMount> mount =
+      server.getMount(mountPath()).getEdenMountPtr();
+
+  fuse_->sendLookup(FUSE_ROOT_ID, "hello");
+  auto lookup = fuse_->recvResponse();
+  ASSERT_EQ(0, lookup.header.error);
+  ASSERT_EQ(sizeof(fuse_entry_out), lookup.body.size());
+  fuse_entry_out entry{};
+  std::memcpy(&entry, lookup.body.data(), sizeof(entry));
+  fuse_read_in read{};
+  read.size = 6;
+  fuse_->sendRequest(FUSE_READ, entry.nodeid, read);
+  EXPECT_EQ(0, fuse_->recvResponse().header.error);
+  auto readContext = backingStore_->takeLastFetchContext();
+
+  server.unmount(mountPath(), UnmountOptions{})
+      .via(server.getMainEventBase())
+      .getVia(server.getMainEventBase());
+  ASSERT_TRUE(driveMainEventBaseUntil(server, [&] { return mount.expired(); }));
+  const ObjectFetchContext::RequestInfo expected{
+      {ObjectFetchContext::kClientCorrelator, "caf-id"},
+      {ObjectFetchContext::kClientEntryPoint, "casfs"}};
+  for (const auto* context : {rootContext.get(), readContext.get()}) {
+    ASSERT_NE(nullptr, context);
+    ASSERT_NE(nullptr, context->getRequestInfo());
+    EXPECT_EQ(expected, *context->getRequestInfo());
+  }
+  EXPECT_EQ("FUSE_READ", readContext->getCauseDetail());
+}
 
 // `eden rm` unmounts a checkout, and `eden stop` arrives while the mount is
 // still shutting down: performCleanup() finds the mount in mountPoints_ and
@@ -1378,6 +1441,144 @@ TEST(EdenServerMountHealthTest, OnlyRunningMountsAreProbed) {
     EXPECT_FALSE(EdenServer::shouldProbeMountHealth(state))
         << "MountState " << static_cast<int>(state) << " must not be probed";
   }
+}
+
+// Drives the recovery state of one checkout directly.
+class CheckoutRecoveryTest : public ::testing::Test {
+ protected:
+  using Outcome = EdenServer::CheckoutRecoveryOutcome;
+  // What an attempt's end asks for: {report the outage, give up}.
+  using Ended = std::pair<bool, bool>;
+  static constexpr Ended kNothing{false, false};
+  static constexpr Ended kReport{true, false};
+  static constexpr Ended kReportAndGiveUp{true, true};
+  static constexpr Ended kGiveUp{false, true};
+
+  // Runs attempt `number`, which an earlier attempt has `reported` or not.
+  Ended attempt(uint32_t number, bool reported, Outcome outcome) {
+    auto begun = server().beginCheckoutRecovery(mountPath_);
+    EXPECT_TRUE(begun.has_value());
+    if (begun) {
+      EXPECT_EQ(number, begun->number);
+      EXPECT_EQ(reported, begun->reported);
+    }
+    auto result = server().endCheckoutRecovery(mountPath_, outcome);
+    return {result.report, result.gaveUp};
+  }
+
+  bool canAttempt() {
+    return server().beginCheckoutRecovery(mountPath_).has_value();
+  }
+
+ private:
+  EdenServer& server() {
+    return testServer_.getServer();
+  }
+
+  TestServer testServer_;
+  const AbsolutePath mountPath_{canonicalPath("/recovering")};
+};
+
+TEST_F(CheckoutRecoveryTest, thirdFailureIsReportedAndGivesUp) {
+  EXPECT_EQ(kNothing, attempt(1, false, Outcome::Failed));
+  EXPECT_EQ(kNothing, attempt(2, false, Outcome::Failed));
+  EXPECT_EQ(kReportAndGiveUp, attempt(3, false, Outcome::Failed));
+  EXPECT_FALSE(canAttempt());
+}
+
+TEST_F(CheckoutRecoveryTest, retryableFailureIsReportedOnceAndRetried) {
+  EXPECT_EQ(kNothing, attempt(1, false, Outcome::RetryableFailure));
+  EXPECT_EQ(kNothing, attempt(2, false, Outcome::Failed));
+  EXPECT_EQ(kReport, attempt(3, false, Outcome::RetryableFailure));
+  EXPECT_EQ(kNothing, attempt(4, true, Outcome::RetryableFailure));
+  EXPECT_EQ(kNothing, attempt(5, true, Outcome::RetryableFailure));
+  EXPECT_TRUE(canAttempt());
+}
+
+TEST_F(CheckoutRecoveryTest, otherFailureAfterTheReportGivesUpUnreported) {
+  for (uint32_t number = 1; number < 3; ++number) {
+    attempt(number, false, Outcome::RetryableFailure);
+  }
+  EXPECT_EQ(kReport, attempt(3, false, Outcome::RetryableFailure));
+  EXPECT_EQ(kGiveUp, attempt(4, true, Outcome::Failed));
+  EXPECT_FALSE(canAttempt());
+}
+
+TEST_F(CheckoutRecoveryTest, remountAfterTheReportEndsTheOutage) {
+  for (uint32_t number = 1; number < 4; ++number) {
+    attempt(number, false, Outcome::RetryableFailure);
+  }
+  EXPECT_EQ(kNothing, attempt(4, true, Outcome::Remounted));
+  // The next outage starts over.
+  EXPECT_EQ(kNothing, attempt(1, false, Outcome::RetryableFailure));
+}
+
+TEST(EdenServerBackingStoreTest, CasStoresAreScopedByManifestAndUseCase) {
+  class Factory : public BackingStoreFactory {
+   public:
+    std::shared_ptr<BackingStore> createBackingStore(
+        BackingStoreType,
+        const CreateParams&) override {
+      ++creations;
+      return std::make_shared<FakeBackingStore>();
+    }
+
+    size_t creations{0};
+  } factory;
+
+  TestServer::Options options;
+  options.backingStoreFactory = &factory;
+  TestServer testServer{options};
+  auto& server = testServer.getServer();
+
+  auto clientDir = testServer.getTmpDir();
+  auto configPath = clientDir + RelativePathPiece{"config.toml"};
+
+  auto makeConfig = [&](std::string_view manifest, std::string_view useCase) {
+    auto contents = fmt::format(
+        "[repository]\ntype = \"cas\"\n"
+        "[cas]\nmanifest-digest = \"{}\"\nuse-case = \"{}\"\n"
+        "manifest-type = \"caf\"\n",
+        manifest,
+        useCase);
+    writeFile(configPath, folly::StringPiece{contents}).value();
+    return CheckoutConfig::loadFromClientDirectory(clientDir, clientDir);
+  };
+
+  constexpr std::string_view manifest =
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1";
+  constexpr std::string_view otherManifest =
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1";
+
+  auto config = makeConfig(manifest, "caf-testing");
+  auto store = server.getBackingStore(
+      BackingStoreType::CAS, "" /* name: unused for CAS */, *config);
+
+  EXPECT_EQ(
+      store,
+      server.getBackingStore(
+          BackingStoreType::CAS, "" /* name: unused for CAS */, *config));
+  EXPECT_EQ(
+      store,
+      server.getBackingStore(BackingStoreType::CAS, "other-name", *config));
+
+  auto differentManifest = makeConfig(otherManifest, "caf-testing");
+  EXPECT_NE(
+      store,
+      server.getBackingStore(
+          BackingStoreType::CAS,
+          "" /* name: unused for CAS */,
+          *differentManifest));
+
+  auto differentUseCase = makeConfig(manifest, "other-use-case");
+  EXPECT_NE(
+      store,
+      server.getBackingStore(
+          BackingStoreType::CAS,
+          "" /* name: unused for CAS */,
+          *differentUseCase));
+
+  EXPECT_EQ(factory.creations, 3);
 }
 
 } // namespace facebook::eden

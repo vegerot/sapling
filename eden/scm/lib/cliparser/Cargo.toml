@@ -14,10 +14,10 @@ exclude = ["BUCK"]
 name = "cliparser"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 cpython = { version = "0.7.2", features = ["python3-sys"], optional = true, default-features = false }
-indexmap = "2.14.2"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+indexmap = "2.15.0"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 shlex = "2.0.1"
 thiserror = "2.0.21"
 

@@ -14,6 +14,7 @@ use sql_ext::Transaction;
 
 use crate::ctx::CommitCloudContext;
 use crate::references::versions::WorkspaceVersion;
+use crate::sql::ops::Freshness;
 use crate::sql::ops::Get;
 use crate::sql::ops::Insert;
 use crate::sql::ops::SqlCommitCloud;
@@ -54,8 +55,9 @@ mononoke_queries! {
         `version` = CASE
             WHEN `version` + 1 = {version} THEN {version}
             ELSE
-                /* hack: the query below always generates runtime error this is a way to raise an exception (err 1242) */
-                (SELECT name FROM sqlite_master WHERE type='table' LIMIT 2)
+                /* hack: abs() of the smallest integer always raises an integer overflow error,
+                  failing the statement like the MySQL query does */
+                abs(-9223372036854775807 - 1)
             END")
     }
 
@@ -76,11 +78,12 @@ impl Get<WorkspaceVersion> for SqlCommitCloud {
     async fn get(
         &self,
         ctx: &CoreContext,
+        freshness: Freshness,
         reponame: String,
         workspace: String,
     ) -> anyhow::Result<Vec<WorkspaceVersion>> {
         let rows = GetVersion::query(
-            &self.connections.read_connection,
+            self.read_connection(freshness),
             ctx.sql_query_telemetry(),
             &reponame.clone(),
             &workspace,

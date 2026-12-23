@@ -3934,6 +3934,44 @@ async fn pushrebase_far_root_case_check_needs_ccsm_enabled(fb: FacebookInit) -> 
 }
 
 #[mononoke::fbinit_test]
+async fn pushrebase_with_frozen_filenodes(fb: FacebookInit) -> Result<(), Error> {
+    // FROZEN filenodes are read but never derived: pushrebase doesn't wait for
+    // their backfill, and what lacks them can still be counted.
+    let ctx = CoreContext::test_mock(fb);
+    let repo: PushrebaseTestRepo = TestRepoFactory::new(fb)?
+        .with_config_override(|config| {
+            let name = config.derived_data_config.enabled_config_name.clone();
+            if let Some(types) = config.derived_data_config.available_configs.get_mut(&name) {
+                types.types.insert(DerivableType::FileNodes);
+                types.frozen_types.insert(DerivableType::FileNodes);
+            }
+        })
+        .build()
+        .await?;
+    let book = master_bookmark();
+    let root = CreateCommitContext::new_root(&ctx, &repo)
+        .add_file("a", "a")
+        .commit()
+        .await?;
+    bookmark(&ctx, &repo, book.clone()).set_to(root).await?;
+    let bcs = CreateCommitContext::new(&ctx, &repo, vec![root])
+        .add_file("b", "b")
+        .commit()
+        .await?;
+    let hg_cs = repo.derive_hg_changeset(&ctx, bcs).await?;
+
+    do_pushrebase(&ctx, &repo, &Default::default(), &book, &hashset![hg_cs])
+        .map_err(|err| format_err!("{err:?}"))
+        .await?;
+    let underived = repo
+        .repo_derived_data()
+        .count_underived::<FilenodesOnlyPublic>(&ctx, root)
+        .await?;
+    assert_eq!(underived, 1, "the root has no filenodes");
+    Ok(())
+}
+
+#[mononoke::fbinit_test]
 async fn pushrebase_far_root_case_check_ignores_existing_conflicts(
     fb: FacebookInit,
 ) -> Result<(), Error> {
@@ -5373,6 +5411,68 @@ async fn pushrebase_of_branch_merge(fb: FacebookInit) -> Result<(), Error> {
         },
     )
     .await?;
+
+    Ok(())
+}
+
+#[mononoke::fbinit_test]
+async fn pushrebase_of_three_parent_merge_fails(fb: FacebookInit) -> Result<(), Error> {
+    let ctx = CoreContext::test_mock(fb);
+    let repo: PushrebaseTestRepo = test_repo_factory::build_empty(ctx.fb).await?;
+
+    let base = CreateCommitContext::new_root(&ctx, &repo)
+        .add_file("base", "base")
+        .commit()
+        .await?;
+    let p1 = CreateCommitContext::new(&ctx, &repo, vec![base])
+        .add_file("p1", "p1")
+        .commit()
+        .await?;
+    let p2 = CreateCommitContext::new(&ctx, &repo, vec![base])
+        .add_file("p2", "p2")
+        .commit()
+        .await?;
+    let p3 = CreateCommitContext::new(&ctx, &repo, vec![base])
+        .add_file("p3", "p3")
+        .commit()
+        .await?;
+    let merge = CreateCommitContext::new(&ctx, &repo, vec![p1, p2, p3])
+        .add_file("merge", "merge")
+        .commit()
+        .await?;
+    let master = CreateCommitContext::new(&ctx, &repo, vec![p1])
+        .add_file("base", "base2")
+        .commit()
+        .await?;
+    bookmark(&ctx, &repo, "master").set_to(master).await?;
+
+    let merge_bcs = merge.load(&ctx, repo.repo_blobstore()).await?;
+    let result = do_pushrebase_bonsai(
+        &ctx,
+        &repo,
+        &PushrebaseFlags::default(),
+        &master_bookmark(),
+        &hashset![merge_bcs],
+        &[],
+        None,
+    )
+    .await;
+
+    match result {
+        Err(PushrebaseError::TooManyParents {
+            changeset_id,
+            parents,
+        }) => {
+            assert_eq!(changeset_id, merge, "the error should name the merge");
+            assert_eq!(parents, 3);
+        }
+        other => panic!("expected TooManyParents, got {other:?}"),
+    }
+    assert_eq!(
+        resolve_cs_id(&ctx, &repo, "master").await?,
+        master,
+        "master should not move"
+    );
 
     Ok(())
 }

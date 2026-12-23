@@ -14,14 +14,14 @@ exclude = ["BUCK"]
 name = "procinfo"
 
 [dependencies]
-libc = "0.2.186"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+libc = "0.2.192"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = "3.27.0"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
-cc = "1.11.1"
+cc = "1.15.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ntapi = "0.4.3"

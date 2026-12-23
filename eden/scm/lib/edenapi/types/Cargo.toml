@@ -18,9 +18,9 @@ name = "macro_test"
 path = "test/basic_test.rs"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 blob = { version = "0.1.0", path = "../../blob" }
-bytes = { version = "1.12.1", features = ["serde"] }
+bytes = { version = "1.12.2", features = ["serde"] }
 manifest-augmented-tree = { version = "0.1.0", path = "../../manifest-augmented-tree" }
 paste = "1.0.14"
 quickcheck = "1.1"
@@ -31,13 +31,13 @@ sapling-minibytes = { version = "0.2.0", path = "../../minibytes" }
 sapling-revisionstore_types = { version = "0.1.0", path = "../../revisionstore/types" }
 sapling-type_macros = { version = "0.1.0", path = "proc_macros" }
 sapling-types = { version = "0.1.0", path = "../../types" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_derive = "1.0.229"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_derive = "1.0.230"
 thiserror = "2.0.21"
 
 [dev-dependencies]
 quickcheck_macros = "1.2.0"
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 
 [features]
 default = ["for-tests"]

@@ -14,13 +14,13 @@ exclude = ["BUCK"]
 name = "edenapi"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
-blake3 = { version = "=1.8.6", features = ["mmap", "rayon", "traits-preview"] }
-chrono = { version = "0.4.45", features = ["clock", "serde", "std"], default-features = false }
+blake3 = { version = "=1.8.9", features = ["mmap", "rayon", "traits-preview"] }
+chrono = { version = "0.4.46", features = ["clock", "serde", "std"], default-features = false }
 futures = { version = "0.3.34", features = ["async-await", "std"], default-features = false }
-hashbrown = "0.17.1"
-itertools = "0.15.0"
+hashbrown = "0.17.2"
+itertools = "0.16.0"
 parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde"] }
 sapling-async-runtime = { version = "0.1.0", path = "../async-runtime" }
 sapling-cats = { version = "0.1.0", path = "../cats" }
@@ -38,11 +38,11 @@ sapling-progress-model = { version = "0.1.0", path = "../progress/model" }
 sapling-repourl = { version = "0.1.0", path = "../repo/url" }
 sapling-types = { version = "0.1.0", path = "../types" }
 sapling-version = { version = "0.1.0", path = "../version" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_cbor = "0.11.2"
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 url = "2.5.8"
 
 [dev-dependencies]

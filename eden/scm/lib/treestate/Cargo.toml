@@ -14,9 +14,9 @@ exclude = ["BUCK"]
 name = "treestate"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 bitflags = { version = "2.13.2", features = ["serde", "std"], default-features = false }
-byteorder = "1.5"
+byteorder = "1.5.1"
 fs-err = "3.3.2"
 sapling-atomicfile = { version = "0.2.0", path = "../atomicfile" }
 sapling-identity = { version = "0.1.0", path = "../identity" }
@@ -24,16 +24,16 @@ sapling-repolock = { version = "0.1.0", path = "../repolock" }
 sapling-types = { version = "0.1.0", path = "../types" }
 sapling-util = { version = "0.2.0", path = "../util" }
 sapling-vlqencoding = { version = "0.2.0", path = "../vlqencoding" }
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 thiserror = "2.0.21"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 twox-hash = { version = "2.1.5", features = ["std", "xxhash64"], default-features = false }
-uuid = { version = "1.29.1", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }
+uuid = { version = "1.29.3", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }
 
 [dev-dependencies]
-itertools = "0.15.0"
+itertools = "0.16.0"
 pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features = false }
 quickcheck = "1.1"
 rand = "0.10.3"
-rand_chacha = "0.10"
+rand_chacha = "0.10.1"
 tempfile = "3.27.0"

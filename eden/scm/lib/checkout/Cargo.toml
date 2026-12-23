@@ -14,7 +14,7 @@ exclude = ["BUCK"]
 name = "checkout"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 edenfs-asserted-states-client = { version = "0.1.0", path = "../../../fs/rust/edenfs-asserted-states-client" }
 fail = { version = "0.5.1", features = ["failpoints"] }
 flume = "0.12.0"
@@ -44,11 +44,11 @@ sapling-types = { version = "0.1.0", path = "../types" }
 sapling-util = { version = "0.2.0", path = "../util" }
 sapling-vfs = { version = "0.1.0", path = "../vfs" }
 sapling-workingcopy = { version = "0.1.0", path = "../workingcopy" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 slex = { version = "0.1.0", path = "../slex" }
 thiserror = "2.0.21"
 toml = { version = "1.2.1", features = ["preserve_order"], optional = true }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 watchman_client = { version = "0.9.0", git = "https://github.com/facebook/watchman.git", branch = "main" }
 
 [dev-dependencies]
@@ -57,7 +57,7 @@ blob = { version = "0.1.0", path = "../blob" }
 quickcheck = "1.1"
 sapling-manifest-tree = { version = "0.1.0", path = "../manifest-tree", features = ["for-tests"] }
 tempfile = "3.27.0"
-walkdir = "2.3"
+walkdir = "3.1.0"
 
 [features]
 eden = ["sapling-edenfs-client", "sapling-hg-metrics", "sapling-workingcopy/eden", "toml"]

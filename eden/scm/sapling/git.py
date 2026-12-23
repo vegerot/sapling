@@ -21,7 +21,7 @@ from typing import Optional, Tuple
 import bindings
 from sapling import tracing
 
-from . import bookmarks as bookmod, error, identity, progress, rcutil, util
+from . import bookmarks as bookmod, error, identity, pathutil, progress, rcutil, util
 from .i18n import _, _n
 from .node import bin, hex, nullid
 
@@ -154,6 +154,15 @@ def clone(ui, url, destpath=None, update=True, pullnames=None, submodule=None):
             basename = os.path.basename(os.path.dirname(url))
         elif basename.endswith(".git"):
             basename = basename[:-4]
+        # The url picks this name, so it can be ".sl", "..", or another name
+        # that would make the current directory look like a repository.
+        try:
+            pathutil.pathauditor(os.getcwd())(basename)
+        except error.Abort as exc:
+            raise error.Abort(
+                _("invalid default clone destination: %s") % exc,
+                hint=_("specify an explicit destination directory"),
+            ) from exc
         destpath = os.path.realpath(basename)
 
     destpath = ui.expandpath(destpath)
@@ -784,7 +793,7 @@ def pullrefspecs(repo, url, refspecs):
             args.append(f"--filter={filter_config}")
     if _supportwritefetchhead(repo):
         args.append("--no-write-fetch-head")
-    args += [url] + refspecs
+    args += ["--", url] + refspecs
     lockfree = repo.config.get.as_bool("experimental", "lock-free-git-fetch")
     with repo.lock(lockfree=lockfree):
         ret = rungit(repo, args)
@@ -835,7 +844,7 @@ def push(repo, dest, pushnode_to_pairs, force=False):
             configs = ["push.negotiate=false"]
         gitdir = readgitdir(repo)
         ret = rungitnorepo(
-            repo.ui, ["push", url, *refspecs], gitdir=gitdir, configs=configs
+            repo.ui, ["push", "--", url, *refspecs], gitdir=gitdir, configs=configs
         )
         # update remotenames
         if ret == 0:
@@ -876,7 +885,7 @@ def listremote(repo, url, patterns):
     patterns = [str(p) for p in patterns]
     if not patterns:
         return {}
-    out = callgit(repo, ["ls-remote", "--refs", url, *patterns])
+    out = callgit(repo, ["ls-remote", "--refs", "--", url, *patterns])
     refs = {}
     for line in out.splitlines():
         if b"\t" not in line:
@@ -1145,20 +1154,17 @@ class Submodule:
         from . import hg
 
         ui = self.parentrepo.ui
+        self.parentrepo.wvfs.audit(self.path)
+        # The path auditor only checks parent components for symlinks, not the
+        # final path itself.
+        if self.parentrepo.wvfs.islink(self.path):
+            raise error.Abort(_("submodule path '%s' is a symlink") % self.path)
         repopath = self.parentrepo.wvfs.join(self.path)
         ident = identity.sniffdir(repopath)
         if ident:
             ui.debug(" initializing submodule workingcopy at %s\n" % repopath)
             repo = setup_repository(self.parentrepo.baseui, repopath, submodule=self)
         else:
-            # Audit the submodule path before any filesystem operations to prevent
-            # symlink traversal attacks (e.g., a symlink in the working copy could
-            # redirect makedirs into .sl/, overwriting internal config).
-            self.parentrepo.wvfs.audit(self.path)
-            # The path auditor only checks parent components for symlinks, not the
-            # final path itself. Explicitly reject if the submodule path is a symlink.
-            if self.parentrepo.wvfs.islink(self.path):
-                raise error.Abort(_("submodule path '%s' is a symlink") % self.path)
             if self.parentrepo.wvfs.isfile(self.path):
                 ui.debug(" unlinking conflicted submodule file at %s\n" % self.path)
                 self.parentrepo.wvfs.unlink(self.path)
@@ -1361,15 +1367,36 @@ def rungitnorepo(ui, args, gitdir=None, configs=None):
     if ui.quiet and gitcmd in {("fetch",), ("init",), ("push",), ("bundle", "create")}:
         cmd.append("--quiet")
     cmd += cmdargs
-    cmd = " ".join(util.shellquote(c) for c in cmd)
     tracing.debug("running %s\n" % cmd)
-    # use ui.system, which goes through shell
-    return ui.system(cmd)
+    return ui.system(cmd, shell=False)
 
 
 def gitbinary(ui):
     """return git executable"""
-    return ui.config("ui", "git") or "git"
+    git = ui.config("ui", "git") or "git"
+    if os.name != "nt":
+        return git
+    # CreateProcess runs .bat and .cmd files through cmd.exe, which re-parses
+    # the arguments, and searches the current directory before PATH, where a
+    # repository can plant git.exe. See Git LFS's CVE-2020-27955:
+    # https://github.com/advisories/GHSA-4g4p-42wc-9f3m
+    name, ext = os.path.splitext(git)
+    if ext.lower() not in ("", ".exe"):
+        raise error.Abort(
+            _("ui.git must be an .exe file on Windows"),
+            hint=_("set ui.git to the path of git.exe"),
+        )
+    if os.path.dirname(git):
+        return git
+    exe = name + ".exe"
+    for path in os.environ.get("PATH", "").split(os.pathsep):
+        fullpath = os.path.join(path.strip('"'), exe)
+        if os.path.isabs(fullpath) and os.path.isfile(fullpath):
+            return fullpath
+    raise error.Abort(
+        _("cannot find %s in PATH") % exe,
+        hint=_("set ui.git to the path of git.exe"),
+    )
 
 
 class gitfilelog:

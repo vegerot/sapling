@@ -8,10 +8,10 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-recursion = "1.2.0"
 async-trait = "0.1.92"
-byteorder = "1.5"
+byteorder = "1.5.1"
 dirs = "7.0"
 dunce = "1.0.5"
 edenfs-config = { version = "0.1.0", path = "../edenfs-config" }
@@ -20,22 +20,22 @@ edenfs-utils = { version = "0.1.0", path = "../edenfs-utils" }
 fbthrift_socket = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 hg_util = { package = "sapling-util", version = "0.2.0", path = "../../../scm/lib/util" }
 mkscratch = { version = "0.1.0", path = "../../../scm/exec/scratch" }
-rayon = "1.11.0"
-regex = "1.13.1"
+rayon = "1.12.0"
+regex = "1.13.2"
 sapling-atomicfile = { version = "0.2.0", path = "../../../scm/lib/atomicfile" }
 sapling-thrift-types = { version = "0.1.0", path = "../../../scm/lib/thrift-types" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 shlex = "2.0.1"
 strum = { version = "0.28.0", features = ["derive"] }
 subprocess = "1.2.3"
-sysinfo = "0.40.1"
+sysinfo = "0.40.5"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 tokio-uds-compat = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 toml = { version = "1.2.1", features = ["preserve_order"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
-uuid = { version = "1.29.1", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
+uuid = { version = "1.29.3", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }
 
 [dev-dependencies]
 rand = "0.10.3"
@@ -43,7 +43,7 @@ serde_test = "1.0.177"
 tempfile = "3.27.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2.186"
+libc = "0.2.192"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 eden_apfs_mount_helper = { version = "0.1.0", path = "../../../scm/exec/eden_apfs_mount_helper" }

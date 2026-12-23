@@ -12,12 +12,13 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     DEPS
       ${LIBGMOCK_LIBRARIES}
       Folly::folly_executors_global_executor
+      Folly::folly_executors_manual_executor
       Folly::folly_file
       Folly::folly_logging_logging
       Folly::folly_random
       Folly::folly_scope_guard
       Folly::folly_synchronized
-      Folly::folly_test_test_utils
+      Folly::folly_testing_test_utils
       eden_fs_config
       eden_fs_fuse
       eden_fs_telemetry_error_logger

@@ -114,10 +114,11 @@ ImmediateFuture<BackingStore::GetRootTreeResult> FakeBackingStore::getRootTree(
 folly::coro::now_task<BackingStore::GetRootTreeResult>
 FakeBackingStore::co_getRootTree(
     const RootId& commitID,
-    const ObjectFetchContextPtr& /*context*/) {
+    const ObjectFetchContextPtr& context) {
   StoredId* storedTreeId;
   {
     auto data = data_.wlock();
+    data->recordFetchContext(context);
     ++data->commitAccessCounts[commitID];
     auto commitIter = data->commits.find(commitID);
     if (commitIter == data->commits.end()) {
@@ -202,8 +203,9 @@ FakeBackingStore::co_getTreeMetadata(
 
 SemiFuture<BackingStore::GetBlobResult> FakeBackingStore::getBlob(
     const ObjectId& id,
-    const ObjectFetchContextPtr& /*context*/) {
+    const ObjectFetchContextPtr& context) {
   auto data = data_.wlock();
+  data->recordFetchContext(context);
   ++data->accessCounts[id];
   auto it = data->blobs.find(id);
   if (it == data->blobs.end()) {
@@ -237,12 +239,14 @@ folly::coro::now_task<BackingStore::GetTreeResult> FakeBackingStore::co_getTree(
       std::move(tree), ObjectFetchContext::Origin::FromNetworkFetch};
 }
 
-folly::coro::Task<BackingStore::GetBlobResult> FakeBackingStore::co_getBlob(
+folly::coro::movable_task<BackingStore::GetBlobResult>
+FakeBackingStore::co_getBlob(
     const ObjectId& id,
-    const ObjectFetchContextPtr& /*context*/) {
+    const ObjectFetchContextPtr& context) {
   folly::SemiFuture<BlobPtr> future = folly::SemiFuture<BlobPtr>::makeEmpty();
   {
     auto data = data_.wlock();
+    data->recordFetchContext(context);
     ++data->accessCounts[id];
     auto it = data->blobs.find(id);
     if (it == data->blobs.end()) {

@@ -14,8 +14,8 @@ exclude = ["BUCK"]
 name = "clidispatch"
 
 [dependencies]
-anyhow = "1.0.104"
-erased-serde = "0.4.11"
+anyhow = "1.0.105"
+erased-serde = "0.4.12"
 hostname = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 sapling-agentdetect = { version = "0.1.0", path = "../agentdetect" }
 sapling-blackbox = { version = "0.1.0", path = "../blackbox" }
@@ -44,7 +44,7 @@ sapling-types = { version = "0.1.0", path = "../types" }
 sapling-util = { version = "0.2.0", path = "../util" }
 sapling-workingcopy = { version = "0.1.0", path = "../workingcopy" }
 thiserror = "2.0.21"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
 sapling-configset = { version = "0.1.0", path = "../config/set" }

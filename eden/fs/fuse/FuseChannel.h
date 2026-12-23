@@ -14,6 +14,7 @@
 #include <folly/container/F14Map.h>
 #include <folly/futures/Future.h>
 #include <folly/futures/Promise.h>
+#include <folly/logging/RateLimiter.h>
 #include <folly/portability/GTestProd.h>
 #include <folly/synchronization/CallOnce.h>
 #include <stdlib.h>
@@ -351,7 +352,8 @@ class FuseChannel final : public FsChannel, public FsInvalidationChannel {
       bool ioUringSkipSelfWakeup = true,
       bool ioUringPreCreateQueues = false,
       size_t numInvalidationThreads = 4,
-      std::chrono::nanoseconds busyPoll = std::chrono::nanoseconds{0});
+      std::chrono::nanoseconds busyPoll = std::chrono::nanoseconds{0},
+      bool atomicRequestCount = true);
 
   FuseChannel(const FuseChannel&) = delete;
   FuseChannel(FuseChannel&&) = delete;
@@ -399,7 +401,15 @@ class FuseChannel final : public FsChannel, public FsInvalidationChannel {
     return stop_.load(std::memory_order_relaxed);
   }
   bool hasPendingRequests() const {
-    return state_.rlock()->pendingRequests != 0;
+    auto state = state_.rlock();
+    if (atomicRequestCount_) {
+      // The workers' token leaves outstanding_ under this lock, and lock-free
+      // decrements never take the count below 2, so this read is consistent.
+      return outstanding_.load(std::memory_order_acquire) >
+          (state->workersStopped ? 0u : 1u);
+    } else {
+      return state->pendingRequests != 0;
+    }
   }
   bool isFuseDeviceValidForWrites() const {
     return isFuseDeviceValid(state_.rlock()->stopReason);
@@ -604,19 +614,13 @@ class FuseChannel final : public FsChannel, public FsInvalidationChannel {
     sendReply(source, request, folly::ByteRange{bytes});
   }
 
-  /**
-   * Sends a reply to a kernel request, consisting of multiple parts.
-   * The `vec` parameter holds an array of payload components and is moved
-   * in to this method which then prepends a fuse_out_header and passes
-   * control along to sendRawReply().
-   *
-   * throws system_error if the write fails.  Writes can fail if the
-   * data we send to the kernel is invalid.
-   */
+  // FUSE_CREATE has two fixed-size payloads, so we can assemble the reply
+  // without allocating after the handler claims it.
   void sendReply(
       const FuseTransport& source,
       const fuse_in_header& request,
-      folly::fbvector<iovec>&& vec) const;
+      const fuse_entry_out& entry,
+      const fuse_open_out& open) const;
 
   /**
    * Sends a reply to a kernel request potentially consisting of multiple
@@ -728,18 +732,13 @@ class FuseChannel final : public FsChannel, public FsInvalidationChannel {
     std::vector<std::thread> workerThreads;
 
     /**
-     * We count live requests to avoid shutting down the session while responses
-     * are pending.
+     * Live requests, when they are counted under this lock rather than in
+     * outstanding_.
      */
     size_t pendingRequests{0};
 
-    /**
-     * We log to scuba when clients see a high number of FUSE requests. It's
-     * likely we exceed this threshold many times in a row, so we only log
-     * once every EdenConfig::highFsRequestsLogInterval. This keeps track of
-     * the last time we logged to scuba.
-     */
-    std::chrono::steady_clock::time_point lastHighFuseRequestsLog_;
+    /** Set when the workers' token is released from outstanding_. */
+    bool workersStopped{false};
 
     /**
      * We track the number of stopped threads, to know when we are done and can
@@ -989,6 +988,16 @@ class FuseChannel final : public FsChannel, public FsInvalidationChannel {
       uint64_t requestId,
       const fuse_in_header& header,
       const std::optional<int64_t>& result);
+  // Called on the handler's side once its future has completed. A handler that
+  // claimed the reply but failed before trying to send it still owes the
+  // kernel an answer: release the reference it took and reply EIO.
+  void replyIfClaimedButUnsent(FuseRequestContext& request) noexcept;
+  // Only the reply owner may record the outcome and release the permit.
+  void completeRequest(
+      std::shared_ptr<FuseRequestContext> request,
+      uint64_t requestId,
+      const fuse_in_header& header,
+      const folly::Try<folly::Unit>& outcome);
   void stopInvalidationThread();
   void sendInvalidation(InvalidationEntry& entry);
   void sendInvalidateInode(InodeNumber ino, int64_t off, int64_t len);
@@ -1089,10 +1098,11 @@ class FuseChannel final : public FsChannel, public FsInvalidationChannel {
    */
   size_t maximumInFlightRequests_;
   /**
-   * We log when the number of pending requests exceeds maximumInFlightRequests,
-   * however to avoid spamming the logs once per highFuseRequestsLogInterval.
+   * We log to scuba when the number of pending requests reaches
+   * maximumInFlightRequests. It's likely we reach it many times in a row, so
+   * this admits one log per highFuseRequestsLogInterval.
    */
-  std::chrono::nanoseconds highFuseRequestsLogInterval_;
+  folly::logging::IntervalRateLimiter highFuseRequestsLogLimiter_;
   /**
    * The duration that must elapse before we consider a FUSE request to be
    * "long running" and therefore log it with StructuredLogger. This value
@@ -1110,6 +1120,11 @@ class FuseChannel final : public FsChannel, public FsInvalidationChannel {
   bool ioUringSkipSelfWakeup_{true};
   bool ioUringPreCreateQueues_{false};
   const std::chrono::nanoseconds busyPoll_;
+  /**
+   * Whether requests are counted in outstanding_; otherwise
+   * State::pendingRequests counts them under the state lock.
+   */
+  const bool atomicRequestCount_;
   std::atomic<int64_t> lastDispatchEndNs_{0};
 #if EDEN_HAVE_FUSE_IO_URING
   mutable folly::once_flag ioUringTransportAvailabilityInitFlag_;
@@ -1153,6 +1168,14 @@ class FuseChannel final : public FsChannel, public FsInvalidationChannel {
   std::atomic<bool> stop_{false};
   folly::once_flag unmountLogFlag_;
   folly::Synchronized<State> state_;
+  /**
+   * Live requests, plus one token held while any worker thread runs, so that
+   * the session does not complete while responses are pending. Requests take
+   * state_'s lock only when one could be the last; whoever takes the count
+   * from one to zero, the last request or the last worker, completes the
+   * session.
+   */
+  std::atomic<size_t> outstanding_{1};
   folly::Promise<StopFuture> initPromise_;
   folly::Promise<folly::Unit> takeoverReadyPromise_;
   folly::Promise<FsStopDataPtr> sessionCompletePromise_;

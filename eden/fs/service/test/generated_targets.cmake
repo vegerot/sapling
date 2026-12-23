@@ -247,13 +247,14 @@ eden_add_test(eden_fs_service_test_eden_server_test
     Folly::folly_io_async_async_socket
     Folly::folly_io_iobuf
     Folly::folly_scope_guard
-    Folly::folly_test_test_utils
+    Folly::folly_testing_test_utils
     eden_fs_config
     eden_fs_inodes
     eden_fs_model
     eden_fs_nfs_mountd_rpc
     eden_fs_nfs_nfs_server
     eden_fs_service_server
+    eden_fs_store_backing_store_interface
     eden_fs_store_context
     eden_fs_takeover
     eden_fs_testharness_fake_backing_store_and_tree_builder

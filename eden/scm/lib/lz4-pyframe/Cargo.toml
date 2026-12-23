@@ -18,8 +18,8 @@ name = "bench"
 harness = false
 
 [dependencies]
-byteorder = "1.5"
-libc = "0.2.186"
+byteorder = "1.5.1"
+libc = "0.2.192"
 lz4-sys = "1.9.4"
 thiserror = "2.0.21"
 

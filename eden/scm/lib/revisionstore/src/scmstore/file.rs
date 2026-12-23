@@ -703,6 +703,7 @@ impl HgIdMutableDeltaStore for FileStore {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -775,6 +776,33 @@ mod tests {
                 results,
             };
             stream::once(async move { Ok(batch) }).boxed()
+        }
+    }
+
+    /// Answers each digest in a batch of its own, all ready at once, and fails
+    /// the request of the second.
+    struct OneBatchPerDigestCasClient(HashMap<CasDigest, Bytes>);
+
+    impl CasClient for OneBatchPerDigestCasClient {
+        fn fetch<'a>(
+            &'a self,
+            digests: &'a [CasDigest],
+            _digest_type: CasDigestType,
+        ) -> BoxStream<'a, Result<CasBatch>> {
+            // `unfold` panics if polled after its end, as a stream may.
+            stream::unfold(digests.iter().enumerate(), move |mut digests| async move {
+                let (index, digest) = digests.next()?;
+                let batch = if index == 1 {
+                    Err(anyhow!("injected CAS request failure"))
+                } else {
+                    Ok(CasBatch {
+                        backend_stats: Default::default(),
+                        results: vec![(*digest, Ok(Some(Blob::Bytes(self.0[digest].clone()))))],
+                    })
+                };
+                Some((batch, digests))
+            })
+            .boxed()
         }
     }
 
@@ -973,10 +1001,25 @@ mod tests {
 
     #[test]
     fn test_cas_error_falls_back_to_edenapi() -> Result<()> {
+        check_cas_fallback(b"content from edenapi\n", b"", true)
+    }
+
+    #[test]
+    fn test_missing_cas_escape_falls_back_to_slapi() -> Result<()> {
+        // The cached aux data lacks the escape block, but the stored filenode has it.
+        check_cas_fallback(
+            b"\x01\nnot a header\n\x01\nreal data\n",
+            b"\x01\n\x01\n",
+            false,
+        )
+    }
+
+    fn check_cas_fallback(data: &'static [u8], header: &[u8], fail_digest: bool) -> Result<()> {
         let remote_dir = TempDir::new()?;
         let remote_repo = eagerepo::EagerRepo::open(remote_dir.path())?;
-        let content_bytes = Bytes::from_static(b"content from edenapi\n");
+        let content_bytes = Bytes::from_static(data);
         let mut hg_blob = vec![0u8; HgId::len() * 2];
+        hg_blob.extend_from_slice(header);
         hg_blob.extend_from_slice(&content_bytes);
         let hgid = remote_repo.add_sha1_blob(&hg_blob)?;
         block_on(remote_repo.flush())?;
@@ -994,14 +1037,16 @@ mod tests {
         aux_cache.put(key.hgid, &aux_data)?;
 
         let cas_client = Arc::new(FakeCasClient {
-            content: Bytes::new(),
+            content: content_bytes,
             fetch_count: AtomicUsize::new(0),
-            failed_digest: Some(CasDigest {
+            failed_digest: fail_digest.then_some(CasDigest {
                 hash: aux_data.blake3,
                 size: aux_data.total_size,
             }),
         });
+        let cache_dir = TempDir::new()?;
         let mut store = FileStore::empty();
+        store.indexedlog_cache = Some(make_indexedlog(&cache_dir));
         store.aux_cache = Some(aux_cache);
         store.edenapi = Some(SaplingRemoteApiFileStore::new(Arc::new(remote_repo)));
         store.cas_manager = Some(Arc::new(
@@ -1010,13 +1055,24 @@ mod tests {
 
         let context = FetchContext::new(FetchMode::AllowRemote);
         let fetched = store
-            .fetch(context.clone(), [key], FileAttributes::CONTENT)
+            .fetch(context.clone(), [key.clone()], FileAttributes::CONTENT)
             .single()?
-            .expect("EdenAPI should satisfy the failed CAS request");
+            .expect("SLAPI should satisfy the failed CAS request");
 
         assert_eq!(fetched.file_content()?, content);
         assert!(context.fetch_from_cas_attempted());
         assert_eq!(cas_client.fetch_count.load(Ordering::Relaxed), 1);
+
+        let cached = store
+            .fetch(
+                FetchContext::new(FetchMode::LocalOnly),
+                [key],
+                FileAttributes::CONTENT,
+            )
+            .single()?
+            .expect("the SLAPI blob should be cached");
+        assert_eq!(cached.hg_content()?.as_ref(), &hg_blob[HgId::len() * 2..]);
+        assert_eq!(cached.file_content()?, content);
 
         Ok(())
     }
@@ -1152,6 +1208,66 @@ mod tests {
         assert_eq!(fetched.file_content()?.into_bytes(), content_bytes);
         assert!(!context.fetch_from_cas_attempted());
         assert_eq!(cas_client.fetch_count.load(Ordering::Relaxed), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_cas_batches_ready_together_are_all_processed() -> Result<()> {
+        let aux_dir = TempDir::new()?;
+        let aux_cache = Arc::new(AuxStore::new(
+            aux_dir.path(),
+            &BTreeMap::<&str, &str>::new(),
+            StoreType::Rotated,
+        )?);
+        let mut contents = HashMap::new();
+        let mut expected = HashMap::new();
+        let mut keys = Vec::new();
+        for i in 0..5 {
+            let content = Bytes::from(format!("content {i}\n"));
+            let mut aux_data = FileAuxData::from_content(&Blob::Bytes(content.clone()));
+            aux_data.file_header_metadata = Some(Bytes::new());
+            let key = Key::new(
+                RepoPathBuf::from_string(format!("file{i}.txt"))?,
+                HgId::from_hex(i.to_string().repeat(HgId::hex_len()).as_bytes())?,
+            );
+            aux_cache.put(key.hgid, &aux_data)?;
+            let digest = CasDigest {
+                hash: aux_data.blake3,
+                size: aux_data.total_size,
+            };
+            contents.insert(digest, content.clone());
+            expected.insert(key.clone(), content);
+            keys.push(key);
+        }
+        let mut store = FileStore::empty();
+        store.aux_cache = Some(aux_cache);
+        store.cas_manager = Some(Arc::new(
+            CasFetchManager::builder(Arc::new(OneBatchPerDigestCasClient(contents.clone())))
+                .build(),
+        ));
+
+        let found = store
+            .fetch(
+                FetchContext::new(FetchMode::AllowRemote),
+                keys,
+                FileAttributes::CONTENT,
+            )
+            .into_iter()
+            .filter_map(|result| result.ok())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found.len(),
+            4,
+            "every batch but the failed one is processed, though all five were ready at once"
+        );
+        for (key, file) in found {
+            assert_eq!(
+                file.file_content()?.into_bytes(),
+                expected[&key],
+                "{key} has its own content"
+            );
+        }
 
         Ok(())
     }

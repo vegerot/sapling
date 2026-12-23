@@ -6,6 +6,8 @@
  */
 
 use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use anyhow::anyhow;
 use arc_swap::ArcSwap;
@@ -152,7 +154,7 @@ async fn test_apply_per_repo_update_calls_receivers() {
         &receivers,
     )
     .await;
-    assert!(succeeded);
+    succeeded.expect("every receiver applies the update");
 
     let calls = receiver.calls.lock().await;
     assert_eq!(
@@ -179,7 +181,7 @@ async fn test_apply_per_repo_update_patches_bulk_arc() {
         &receivers,
     )
     .await;
-    assert!(succeeded);
+    succeeded.expect("every receiver applies the update");
 
     let after = repo_configs.load();
     let stored = after
@@ -204,7 +206,7 @@ async fn test_apply_per_repo_update_maintains_id_index() {
         &receivers,
     )
     .await;
-    assert!(succeeded);
+    succeeded.expect("every receiver applies the update");
 
     let after = repo_configs.load();
     assert!(after.repos.contains_key("foo"), "foo missing by name");
@@ -237,7 +239,7 @@ async fn test_apply_per_repo_update_arc_patched_before_receiver_called() {
         &receivers,
     )
     .await;
-    assert!(succeeded);
+    succeeded.expect("every receiver applies the update");
 
     let calls = receiver.calls.lock().await;
     let snapshot = &calls[0].bulk_arc_snapshot;
@@ -278,7 +280,7 @@ async fn test_apply_per_repo_update_fans_out_to_all_receivers() {
         &receivers,
     )
     .await;
-    assert!(succeeded);
+    succeeded.expect("every receiver applies the update");
 
     assert_eq!(r1.calls.lock().await.len(), 1, "first receiver called");
     assert_eq!(r2.calls.lock().await.len(), 1, "second receiver called");
@@ -325,7 +327,7 @@ async fn test_apply_per_repo_update_receiver_error_does_not_block_others() {
         &receivers,
     )
     .await;
-    assert!(!succeeded, "must return false when any receiver fails");
+    assert!(succeeded.is_err(), "must fail when any receiver fails");
 
     assert_eq!(
         healthy.calls.lock().await.len(),
@@ -418,7 +420,7 @@ async fn test_handle_per_repo_fire_drops_removed_repo() {
         Ok(Arc::new(RepoSpec::default())),
         fresh_watcher(),
         &handles,
-        Some("test_tier"),
+        Some("test_tier".into()),
         None,
         &configs,
         &receivers,
@@ -451,7 +453,7 @@ async fn test_handle_per_repo_fire_drops_on_err_result() {
         Err(anyhow!("simulated watch channel closed")),
         fresh_watcher(),
         &handles,
-        Some("test_tier"),
+        Some("test_tier".into()),
         None,
         &configs,
         &receivers,
@@ -485,7 +487,7 @@ async fn test_handle_per_repo_fire_repushes_when_tier_missing() {
         Ok(Arc::new(RepoSpec::default())),
         fresh_watcher(),
         &handles,
-        None, // tier_name missing
+        None, // tier missing
         None,
         &configs,
         &receivers,
@@ -515,7 +517,7 @@ async fn test_handle_per_repo_fire_repushes_when_manifest_missing() {
         Ok(Arc::new(RepoSpec::default())),
         fresh_watcher(),
         &handles,
-        Some("test_tier"),
+        Some("test_tier".into()),
         None, // manifest missing
         &configs,
         &receivers,
@@ -554,7 +556,7 @@ async fn test_handle_per_repo_fire_defers_repo_missing_from_manifest() {
         Ok(Arc::new(RepoSpec::default())),
         fresh_watcher(),
         &handles,
-        Some("test_tier"),
+        Some("test_tier".into()),
         Some(&ServiceManifest::from(good_manifest("tier", vec![]))),
         &configs,
         &receivers,
@@ -623,7 +625,7 @@ async fn test_handle_per_repo_fire_applies_the_spec_the_handle_holds() {
         Ok(Arc::new(old_path_spec)),
         fresh_watcher(),
         &handles,
-        Some("test_tier"),
+        Some("test_tier".into()),
         Some(&manifest),
         &configs,
         &receivers,
@@ -664,7 +666,7 @@ async fn test_handle_per_repo_fire_skips_unchanged_spec() {
         Ok(spec.clone()), // identical content to the seeded prev_spec
         fresh_watcher(),
         &handles,
-        Some("test_tier"),
+        Some("test_tier".into()),
         Some(&manifest),
         &configs,
         &receivers,
@@ -906,6 +908,7 @@ impl ReloadFixture {
         let source = ConfigSource {
             manifest: self.manifest.clone(),
             tier: "test_tier".to_string(),
+            service: None,
         };
         run_reload_pass(
             &source,
@@ -928,6 +931,68 @@ impl ReloadFixture {
             .trusted_parties_hipster_tier
             .clone()
     }
+}
+
+/// Fails every bulk update while `failing` is set.
+struct SwitchableBulkReceiver {
+    failing: AtomicBool,
+}
+
+#[async_trait]
+impl ConfigUpdateReceiver for SwitchableBulkReceiver {
+    async fn apply_update(
+        &self,
+        _repo_configs: Arc<RepoConfigs>,
+        _storage_configs: Arc<StorageConfigs>,
+    ) -> Result<()> {
+        if self.failing.load(Ordering::SeqCst) {
+            Err(anyhow!("simulated bulk receiver failure"))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn apply_repo_update(&self, _repo_name: &str, _repo_config: &RepoConfig) -> Result<()> {
+        Ok(())
+    }
+}
+
+// A receiver that failed on the committed manifest stays reported, as later
+// passes skip that manifest, until a later manifest reaches every receiver.
+#[mononoke::test]
+async fn test_receiver_failure_stays_reported_until_a_later_manifest_applies() {
+    let v0 = good_manifest("tier_v0", vec![tier_entry("foo", true)]);
+    let mut fx = ReloadFixture::new(&v0, &["foo"]);
+    let receiver = Arc::new(SwitchableBulkReceiver {
+        failing: AtomicBool::new(true),
+    });
+    fx.receivers.store(Arc::new(vec![
+        receiver.clone() as Arc<dyn ConfigUpdateReceiver>
+    ]));
+
+    fx.run().await;
+    assert_eq!(fx.state.receiver_failures.len(), 1, "the failure is kept");
+    assert!(
+        fx.state.receiver_failures[0].contains("simulated bulk receiver failure"),
+        "{:?}",
+        fx.state.receiver_failures
+    );
+
+    fx.run().await;
+    assert_eq!(
+        fx.state.receiver_failures.len(),
+        1,
+        "a pass that skips the committed manifest keeps the failure"
+    );
+
+    receiver.failing.store(false, Ordering::SeqCst);
+    let v1 = good_manifest("tier_v1", vec![tier_entry("foo", true)]);
+    fx.swap_manifest(&v1, 1);
+    fx.run().await;
+    assert!(
+        fx.state.receiver_failures.is_empty(),
+        "a later manifest every receiver applies clears it"
+    );
 }
 
 // Manifest keep-last-known-good: a failed pass mutates nothing and must not dedup away the retry.
@@ -1314,9 +1379,17 @@ async fn test_manifest_reload_reparses_on_a_named_preset_change_only() {
             repo_name: "repo/x".to_owned(),
             repo_id: 1,
             spec_path: "x".to_owned(),
-            services: Some([(repos::MononokeService::SCS_SERVER, true)].into()),
+            loading_profile: "scs".to_owned(),
             ..Default::default()
         }],
+        loading_profiles: [(
+            "scs".to_owned(),
+            repos::LoadingProfile {
+                services: vec![repos::MononokeService::SCS_SERVER],
+                ..Default::default()
+            },
+        )]
+        .into(),
         presets: Some(
             std::iter::once(("git".to_string(), git_preset))
                 .chain(other.map(|name| (name.to_string(), Default::default())))

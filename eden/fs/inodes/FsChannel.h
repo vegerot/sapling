@@ -12,6 +12,7 @@
 #include <string_view>
 
 #include <folly/coro/safe/NowTask.h>
+#include <cstdint>
 #include <memory>
 #include "eden/common/utils/ImmediateFuture.h"
 #include "eden/common/utils/PathFuncs.h"
@@ -87,7 +88,7 @@ using FsStopDataPtr = std::unique_ptr<FsStopData>;
 /**
  * A connection to a userspace filesystem driver.
  *
- * In practice, this is FuseChannel, Nfsd3, or PrjfsChannel.
+ * In practice, this is FuseChannel, Nfsd3, PrjfsChannel, or FSKitRpcChannel.
  */
 class FsChannel {
  public:
@@ -160,6 +161,10 @@ class FsChannel {
    * Returns true if takeover is supported and a takeover attempt has begun.
    */
   virtual bool takeoverStop() = 0;
+
+  virtual bool canTakeover(uint64_t /*protocolCapabilities*/) const {
+    return true;
+  }
 
   /**
    * Returns the ProcessAccessLog used to track this channel's filesystem

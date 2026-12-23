@@ -138,7 +138,7 @@ except ImportError:
 
 
 from eden.fs.cli.buck import get_buck_command, run_buck_command
-from eden.fs.cli.config import HG_REPO_TYPES
+from eden.fs.cli.config import CAS_REPO_TYPE, HG_REPO_TYPES
 
 try:
     from eden.fs.cli.doctor.facebook.check_x509 import find_x509_path, validate_x509
@@ -525,6 +525,20 @@ class ListCmd(Subcmd):
             )
 
 
+def _clone_failed(message: str, exc: Optional[BaseException] = None) -> int:
+    """Print why `eden clone` failed and record it in the error report.
+
+    The report keeps the first line of `message`, without its "error: " prefix,
+    so the command's telemetry says which check failed.
+    """
+    print_stderr(message)
+    first_line = next(
+        (line.strip() for line in message.splitlines() if line.strip()), ""
+    )
+    error_report.record(first_line.removeprefix("error: "), exc)
+    return 1
+
+
 @subcmd("clone", "Create a clone of a specific repo and check it out")
 class CloneCmd(Subcmd):
     def setup_parser(self, parser: argparse.ArgumentParser) -> None:
@@ -587,10 +601,21 @@ class CloneCmd(Subcmd):
             "--backing-store",
             help=(
                 "Clone the path with a specified Backing Store implementation. "
-                "Currently only supports 'filteredhg' (all) and 'http' (Linux). "
-                "Takes precedent over the inferred backing store type from the "
-                "existing repository we're cloning from."
+                "Currently only supports 'filteredhg' (all), 'cas' (Linux), "
+                "and 'http' (Linux). For 'cas', repo is a manifest digest "
+                "(hash:size). Takes precedent over the inferred "
+                "backing store type from the existing repository we're cloning from."
             ),
+        )
+
+        parser.add_argument(
+            "--cas-use-case",
+            help="CAS use case for --backing-store=cas",
+        )
+        parser.add_argument(
+            "--cas-manifest-type",
+            choices=["caf"],
+            help="CAS manifest type for --backing-store=cas (currently CAF only)",
         )
 
         parser.add_argument(
@@ -637,7 +662,24 @@ class CloneCmd(Subcmd):
             help=argparse.SUPPRESS,
         )
 
-    def run(self, args: argparse.Namespace) -> int:
+    def run(self, args: argparse.Namespace) -> int:  # noqa: C901
+        if args.backing_store == CAS_REPO_TYPE:
+            if sys.platform != "linux":
+                return _clone_failed(
+                    "error: CAS backing store is only available on Linux"
+                )
+            if args.rev is not None:
+                return _clone_failed(
+                    "error: --rev is not supported for CAS; pass the manifest digest as repo"
+                )
+        else:
+            for flag, value in (
+                ("--cas-use-case", args.cas_use_case),
+                ("--cas-manifest-type", args.cas_manifest_type),
+            ):
+                if value is not None:
+                    return _clone_failed(f"error: {flag} requires --backing-store=cas")
+
         instance = get_eden_instance(args)
 
         # Make sure the destination directory does not exist or is an empty
@@ -645,17 +687,18 @@ class CloneCmd(Subcmd):
         # mount, but check this here just to fail early if things look wrong.)
         try:
             for _ in os.listdir(args.path):
-                print_stderr(f"error: destination path {args.path} is not empty")
-                return 1
+                return _clone_failed(
+                    f"error: destination path {args.path} is not empty"
+                )
         except OSError as ex:
             if ex.errno == errno.ENOTDIR:
-                print_stderr(f"error: destination path {args.path} is not a directory")
-                return 1
-            elif ex.errno != errno.ENOENT:
-                print_stderr(
-                    f"error: unable to access destination path {args.path}: {ex}"
+                return _clone_failed(
+                    f"error: destination path {args.path} is not a directory"
                 )
-                return 1
+            elif ex.errno != errno.ENOENT:
+                return _clone_failed(
+                    f"error: unable to access destination path {args.path}: {ex}", ex
+                )
 
         # pyre-fixme[53]: Captured variable `instance` is not annotated.
         # pyre-fixme[3]: Return type must be annotated.
@@ -679,12 +722,11 @@ class CloneCmd(Subcmd):
         if max_clones > 0:
             current_clone_count = len(instance.get_checkouts())
             if current_clone_count >= max_clones:
-                print_stderr(
+                return _clone_failed(
                     f"error: maximum number of Eden clones ({max_clones}) reached. "
                     f"You currently have {current_clone_count} clone(s). "
                     f"Remove existing clones with `eden rm` before creating a new one."
                 )
-                return 1
 
         # Check if requested path is inside an existing checkout or backing_repo of existing checkout
         instance = EdenInstance(args.config_dir, args.etc_eden_dir, args.home_dir)
@@ -701,7 +743,7 @@ class CloneCmd(Subcmd):
     may cause `eden doctor` and `eden rm` to encounter spurious behavior."""
                     )
                 else:
-                    print_stderr(
+                    return _clone_failed(
                         f"""\
     error: destination path {args.path} is within an existing checkout {existing_checkout.path}.
 
@@ -709,9 +751,8 @@ class CloneCmd(Subcmd):
     `eden doctor` and `eden rm` to encounter spurious behavior. If you DO
     want nested checkouts, re-run `eden clone` with --allow-nested-checkout or -n."""
                     )
-                    return 1
             if problem_type == config_mod.CheckoutPathProblemType.INSIDE_BACKING_REPO:
-                print_stderr(
+                return _clone_failed(
                     f"""\
     error: destination path {args.path} is being created within backing repo of an existing checkout
     {existing_checkout.path} located at {existing_checkout.get_backing_repo_path()}.
@@ -720,7 +761,6 @@ class CloneCmd(Subcmd):
     `eden doctor` and `eden rm` to encounter spurious behavior and may also degrade performance
     of source control operations."""
                 )
-                return 1
 
         if args.case_sensitive and sys.platform != "linux":
             print(
@@ -752,10 +792,9 @@ is case-sensitive. This is not recommended and is intended only for testing."""
 
         # Filters are only valid for repos using FilteredFS
         if filter_paths and not args.backing_store == "filteredhg":
-            print_stderr(
+            return _clone_failed(
                 "error: --filter-paths can only be used with --backing-store=filteredhg"
             )
-            return 1
 
         # Find the repository information
         try:
@@ -776,11 +815,12 @@ is case-sensitive. This is not recommended and is intended only for testing."""
                 ),
             )
         except util.RepoError as ex:
-            print_stderr("error: {}", ex)
-            return 1
+            return _clone_failed(f"error: {ex}", ex)
 
         # If it's source control repository
-        if not args.backing_store or args.backing_store in HG_REPO_TYPES:
+        if repo_config.scm_type != CAS_REPO_TYPE and (
+            not args.backing_store or args.backing_store in HG_REPO_TYPES
+        ):
             # Find the commit to check out
             if args.rev is not None:
                 if args.skip_commit_resolve:
@@ -788,32 +828,31 @@ is case-sensitive. This is not recommended and is intended only for testing."""
                         len(args.rev) == 40
                         and all(c in "0123456789abcdefABCDEF" for c in args.rev)
                     ):
-                        print_stderr(
+                        return _clone_failed(
                             f"error: --skip-commit-resolve requires a full 40-character hex hash, got {args.rev!r}"
                         )
-                        return 1
                     commit = args.rev
                 else:
                     try:
                         commit = repo.get_commit_hash(args.rev)
                     except Exception as ex:
-                        print_stderr(
-                            f"error: unable to find hash for commit {args.rev!r}: {ex}"
+                        return _clone_failed(
+                            f"error: unable to find hash for commit {args.rev!r}: {ex}",
+                            ex,
                         )
-                        return 1
             else:
                 try:
                     commit = repo.get_commit_hash(repo_config.default_revision)
                 except Exception as ex:
-                    print_stderr(
+                    return _clone_failed(
                         f"error: unable to find hash for commit "
-                        f"{repo_config.default_revision!r}: {ex}"
+                        f"{repo_config.default_revision!r}: {ex}",
+                        ex,
                     )
-                    return 1
 
                 NULL_REVISION = "0" * 40
                 if commit == NULL_REVISION and not args.allow_empty_repo:
-                    print_stderr(
+                    return _clone_failed(
                         f"""\
     error: the initial revision that would be checked out is the empty commit
 
@@ -822,24 +861,38 @@ is case-sensitive. This is not recommended and is intended only for testing."""
     If you do want to check out the empty commit,
     re-run `eden clone` with --allow-empty-repo"""
                     )
-                    return 1
 
+        elif repo_config.scm_type == CAS_REPO_TYPE:
+            repo_config = repo_config._replace(
+                cas=config_mod.CasConfig(
+                    manifest_digest=repo.source,
+                    use_case=args.cas_use_case or "",
+                    manifest_type=args.cas_manifest_type or "",
+                )
+            )
+            if repo_config.cas is None or not repo_config.cas.use_case:
+                return _clone_failed("error: --cas-use-case is required for CAS")
+            if not repo_config.cas.manifest_type:
+                return _clone_failed("error: --cas-manifest-type is required for CAS")
+            commit = repo_config.cas.manifest_digest
+            try:
+                util.create_caf_rootid(commit)
+            except ValueError as ex:
+                return _clone_failed(f"error: {ex}", ex)
         elif args.backing_store == "http":
             if sys.platform != "linux":
-                print_stderr(
+                return _clone_failed(
                     "error: http backing store was passed but this feature is only available on Linux"
                 )
-                return 1
             if args.rev is None:
                 commit = "/"
             else:
                 if args.rev.startswith("/") and args.rev.endswith("/"):
                     commit = args.rev
                 else:
-                    print_stderr(
+                    return _clone_failed(
                         "error: http backing store revision (root path) should begin and end with '/'"
                     )
-                    return 1
         else:
             raise util.RepoError(f"Unsupported backing store {args.backing_store}.")
 
@@ -851,6 +904,7 @@ is case-sensitive. This is not recommended and is intended only for testing."""
                 wait_for_instance_healthy(instance, 600)
             except EdenStartError as error:
                 print(error)
+                error_report.record(str(error), error)
                 return 1
             print("EdenFS started.")
         elif not health_info.is_healthy():
@@ -866,11 +920,17 @@ is case-sensitive. This is not recommended and is intended only for testing."""
             if exit_code != 0:
                 return exit_code
 
-        print(f"Cloning new repository at {args.path}...")
+        if repo_config.scm_type == CAS_REPO_TYPE:
+            print(f"Mounting CAS manifest at {args.path}...")
+        else:
+            print(f"Cloning new repository at {args.path}...")
 
         try:
             instance.clone(repo_config, args.path, commit, filter_paths)
-            print(f"Success.  Checked out commit {commit:.8}")
+            if repo_config.scm_type == CAS_REPO_TYPE:
+                print(f"Success. Mounted CAS manifest {commit}")
+            else:
+                print(f"Success.  Checked out commit {commit:.8}")
             # In the future it would probably be nice to fork a background
             # process here to prefetch files that we think the user is likely
             # to want to access soon.
@@ -879,12 +939,14 @@ is case-sensitive. This is not recommended and is intended only for testing."""
             print_stderr(
                 f"{ForegroundColor.RED.value}Failed to clone.{ForegroundColor.RESET.value} Error from EdenFS: {ex}"
             )
+            error_report.record(f"Failed to clone: {ex}", ex)
             error_code = getattr(ex, "errorCode", None)
             return int(error_code) if error_code else 1
         except Exception as ex:
             print_stderr(
                 f"{ForegroundColor.RED.value}Failed to clone.{ForegroundColor.RESET.value} Error: {ex}"
             )
+            error_report.record(f"Failed to clone: {ex}", ex)
             return 1
 
 
@@ -1713,6 +1775,7 @@ class MountCmd(Subcmd):
                     return exitcode
             except (EdenError, EdenNotRunningError) as ex:
                 print_stderr("error: {}", ex)
+                error_report.record(f"failed to mount {path}: {ex}", ex)
                 return 1
 
         if args.mount_all:
@@ -1739,6 +1802,7 @@ class MountCmd(Subcmd):
                     print(
                         f"Failed to mount {path}:\n{ex}\nPlease run 'eden doctor' to fix it"
                     )
+                    error_report.record(f"failed to mount {path}: {ex}", ex)
                     exitcode = 1
         return exitcode
 
@@ -2282,12 +2346,14 @@ class RemoveCmd(Subcmd):
         msg: str,
         exit_code: int = 1,
     ) -> int:
-        """Record a failed removal in telemetry, print it, and return the exit code.
+        """Record a failed removal in telemetry and in the error report, print
+        it, and return the exit code.
 
         `exit_code` is a column of the Hive copy of the telemetry table, so the
         DSU pipeline can tell a caller error (EX_NOINPUT) from a failed
         removal; `failure_kind` names the step for the Scuba table."""
         telemetry_sample.fail(msg.strip())
+        error_report.record(msg.strip())
         telemetry_sample.add_string("failure_kind", kind)
         telemetry_sample.add_int("exit_code", exit_code)
         print_stderr(msg)

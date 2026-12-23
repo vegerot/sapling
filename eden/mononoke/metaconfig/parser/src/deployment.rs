@@ -25,6 +25,7 @@ use metaconfig_types::CommonConfig;
 use metaconfig_types::RepoConfig;
 use repos::Deployment;
 use repos::DeploymentRepo;
+use repos::LoadingProfile;
 use repos::MononokeService;
 use repos::RawCommonConfig;
 use repos::RawP4ServerConfig;
@@ -34,6 +35,7 @@ use repos::TierManifest;
 use repos::TierRepoEntry;
 
 use crate::Presets;
+use crate::config::ConfigFor;
 use crate::config::StorageConfigs;
 use crate::config::check_manifest_repo_id;
 use crate::config::parse_common_and_storage;
@@ -94,14 +96,19 @@ impl ServiceManifest {
         self.by_name.get(repo_name).map(|index| &self.repos[*index])
     }
 
-    /// `repo_name`'s config from `spec`, resolved for `tier` with this
+    /// `repo_name`'s config from `spec`, resolved for `config_for` with this
     /// manifest's storage configs and presets. Fails if the manifest doesn't
     /// list the repo, or lists it under another repo id.
-    pub fn repo_config(&self, repo_name: &str, spec: RepoSpec, tier: &str) -> Result<RepoConfig> {
+    pub fn repo_config(
+        &self,
+        repo_name: &str,
+        spec: RepoSpec,
+        config_for: impl Into<ConfigFor>,
+    ) -> Result<RepoConfig> {
         let entry = self
             .repo(repo_name)
             .ok_or_else(|| ConfigurationError::RepoNotInManifest(repo_name.to_owned()))?;
-        let config = parse_repo_spec(spec, tier, &self.storage, self.presets.as_ref())
+        let config = parse_repo_spec(spec, config_for, &self.storage, self.presets.as_ref())
             .with_context(|| format!("Failed to parse RepoSpec for repo {repo_name}"))?;
         check_manifest_repo_id(entry, &config)?;
         Ok(config)
@@ -178,9 +185,9 @@ pub fn service_view(
     let mut ids = HashSet::new();
     let mut repos = Vec::new();
     for repo in &deployment.repos {
-        let services = repo_services(deployment, repo)
+        let profile = repo_profile(deployment, repo)
             .with_context(|| format!("Invalid repo in the deployment at {location}"))?;
-        if !services.contains(&service) {
+        if !profile.services.contains(&service) {
             continue;
         }
         if !names.insert(repo.repo_name.as_str()) {
@@ -207,8 +214,10 @@ pub fn service_view(
             repo_name: repo.repo_name.clone(),
             repo_id: repo.repo_id,
             config_path,
-            is_deep_sharded: repo.is_deep_sharded,
+            is_deep_sharded: profile.deep_sharded.contains(&service),
+            lazy_loading: Some(profile.lazy_loading.contains(&service)),
             enabled: repo.enabled,
+            default_commit_identity_scheme: repo.default_commit_identity_scheme,
             ..Default::default()
         });
     }
@@ -225,31 +234,33 @@ pub fn service_view(
     })
 }
 
-/// The services that serve `repo`: those of its service groups, adjusted by
-/// its own `services`.
+/// `repo`'s loading profile: the services that serve it, and those of them
+/// that deep-shard it or load it lazily.
+pub fn repo_profile<'a>(
+    deployment: &'a Deployment,
+    repo: &DeploymentRepo,
+) -> Result<&'a LoadingProfile> {
+    deployment
+        .loading_profiles
+        .get(&repo.loading_profile)
+        .with_context(|| {
+            format!(
+                "Repo {} names unknown loading profile {}",
+                repo.repo_name, repo.loading_profile
+            )
+        })
+}
+
+/// The services that serve `repo`.
 pub fn repo_services(
     deployment: &Deployment,
     repo: &DeploymentRepo,
 ) -> Result<BTreeSet<MononokeService>> {
-    let mut services = BTreeSet::new();
-    for name in repo.service_groups.iter().flatten() {
-        let Some(group) = deployment
-            .service_groups
-            .as_ref()
-            .and_then(|groups| groups.get(name))
-        else {
-            bail!("Repo {} names unknown service group {name}", repo.repo_name);
-        };
-        services.extend(group.iter().copied());
-    }
-    for (service, serves) in repo.services.iter().flatten() {
-        if *serves {
-            services.insert(*service);
-        } else {
-            services.remove(service);
-        }
-    }
-    Ok(services)
+    Ok(repo_profile(deployment, repo)?
+        .services
+        .iter()
+        .copied()
+        .collect())
 }
 
 /// Where deployments and their repos' specs are read from: a config store,
@@ -408,20 +419,23 @@ mod tests {
         Ok(())
     }
 
+    fn profile(services: &[MononokeService], deep_sharded: &[MononokeService]) -> LoadingProfile {
+        LoadingProfile {
+            services: services.to_vec(),
+            deep_sharded: deep_sharded.to_vec(),
+            ..Default::default()
+        }
+    }
+
     fn deployment() -> Deployment {
-        let repo = |name: &str, id, services: Vec<MononokeService>| DeploymentRepo {
+        let repo = |name: &str, id, profile: &str| DeploymentRepo {
             repo_name: name.to_owned(),
             repo_id: id,
             spec_path: name.to_owned(),
-            is_deep_sharded: id == 2,
-            services: Some(
-                services
-                    .into_iter()
-                    .map(|service| (service, true))
-                    .collect(),
-            ),
+            loading_profile: profile.to_owned(),
             ..Default::default()
         };
+        let scs_and_git = [MononokeService::SCS_SERVER, MononokeService::GIT_SERVER];
         Deployment {
             common: RawCommonConfig {
                 trusted_parties_hipster_tier: Some("mononoke".to_owned()),
@@ -444,14 +458,13 @@ mod tests {
                     ..Default::default()
                 },
             },
-            repos: vec![
-                repo("hg", 1, vec![MononokeService::SCS_SERVER]),
-                repo(
-                    "git",
-                    2,
-                    vec![MononokeService::SCS_SERVER, MononokeService::GIT_SERVER],
-                ),
-            ],
+            repos: vec![repo("hg", 1, "scs"), repo("git", 2, "deep")],
+            loading_profiles: btreemap! {
+                "scs".to_owned() => profile(&[MononokeService::SCS_SERVER], &[]),
+                "deep".to_owned() => profile(&scs_and_git, &scs_and_git),
+                "lfs".to_owned() => profile(&[MononokeService::LFS_SERVER], &[]),
+                "git".to_owned() => profile(&[MononokeService::GIT_SERVER], &[]),
+            },
             ..Default::default()
         }
     }
@@ -489,6 +502,7 @@ mod tests {
                 repo_id: 2,
                 config_path: "scm/mononoke/repos/git".to_owned(),
                 is_deep_sharded: true,
+                lazy_loading: Some(false),
                 ..Default::default()
             }],
         );
@@ -540,7 +554,7 @@ mod tests {
         let mut deployment = deployment();
         // Another service's repo may repeat a name: this service never sees it.
         let mut other = deployment.repos[1].clone();
-        other.services = Some(btreemap! {MononokeService::LFS_SERVER => true});
+        other.loading_profile = "lfs".to_owned();
         deployment.repos.push(other);
         service_view(&deployment, MononokeService::GIT_SERVER, &location)
             .expect("the git server sees repo git once");
@@ -550,7 +564,7 @@ mod tests {
         let mut deployment = self::deployment();
         let mut duplicate = deployment.repos[1].clone();
         duplicate.repo_name = "other".to_owned();
-        duplicate.services = Some(btreemap! {MononokeService::GIT_SERVER => true});
+        duplicate.loading_profile = "git".to_owned();
         deployment.repos.push(duplicate);
         let error = service_view(&deployment, MononokeService::GIT_SERVER, &location)
             .expect_err("two git server repos with one id");
@@ -568,37 +582,45 @@ mod tests {
     }
 
     #[mononoke::test]
-    fn test_service_groups() -> Result<()> {
+    fn test_service_view_reads_loading_profiles() -> Result<()> {
         let mut deployment = deployment();
-        deployment.service_groups = Some(btreemap! {
-            "git".to_owned() => vec![MononokeService::GIT_SERVER],
-        });
-        // hg is served by its own service and by its group's.
-        deployment.repos[0].service_groups = Some(vec!["git".to_owned()]);
-        let git = service_view(&deployment, MononokeService::GIT_SERVER, &prod())?;
-        assert_eq!(
-            git.manifest
-                .repos
-                .iter()
-                .map(|repo| repo.repo_name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["hg", "git"],
+        deployment.loading_profiles.insert(
+            "git_deep".to_owned(),
+            LoadingProfile {
+                lazy_loading: vec![MononokeService::SCS_SERVER],
+                ..profile(
+                    &[MononokeService::SCS_SERVER, MononokeService::GIT_SERVER],
+                    &[MononokeService::GIT_SERVER],
+                )
+            },
         );
-        let scs = service_view(&deployment, MononokeService::SCS_SERVER, &prod())?;
-        assert_eq!(scs.manifest.repos.len(), 2);
+        deployment.repos[1].loading_profile = "git_deep".to_owned();
+        let view = |service| -> Result<Vec<(String, bool, Option<bool>)>> {
+            Ok(service_view(&deployment, service, &prod())?
+                .manifest
+                .repos
+                .into_iter()
+                .map(|entry| (entry.repo_name, entry.is_deep_sharded, entry.lazy_loading))
+                .collect())
+        };
+        assert_eq!(
+            view(MononokeService::GIT_SERVER)?,
+            vec![("git".to_owned(), true, Some(false))]
+        );
+        assert_eq!(
+            view(MononokeService::SCS_SERVER)?,
+            vec![
+                ("hg".to_owned(), false, Some(false)),
+                ("git".to_owned(), false, Some(true)),
+            ],
+            "the profile says which services serve a repo, deep-shard it and load it lazily"
+        );
 
-        // A repo's own entry removes a service its groups give it.
-        deployment.repos[1].service_groups = Some(vec!["git".to_owned()]);
-        deployment.repos[1].services = Some(btreemap! {MononokeService::GIT_SERVER => false});
-        let git = service_view(&deployment, MononokeService::GIT_SERVER, &prod())?;
-        assert_eq!(git.manifest.repos.len(), 1);
-        assert_eq!(git.manifest.repos[0].repo_name, "hg");
-
-        deployment.repos[0].service_groups = Some(vec!["missing".to_owned()]);
+        deployment.repos[1].loading_profile = "missing".to_owned();
         let error = service_view(&deployment, MononokeService::SCS_SERVER, &prod())
-            .expect_err("a repo names an unknown group");
+            .expect_err("a repo names an unknown profile");
         assert!(
-            format!("{error:#}").contains("unknown service group missing"),
+            format!("{error:#}").contains("unknown loading profile missing"),
             "{error:#}"
         );
         Ok(())
@@ -616,11 +638,13 @@ mod tests {
                 "99": {"legacy_tier": "new_tier"},
             },
             "repos": [
-                {"repo_name": "a", "repo_id": 1, "spec_path": "a",
-                 "is_deep_sharded": false, "services": {"3": true, "99": true}},
-                {"repo_name": "b", "repo_id": 2, "spec_path": "b",
-                 "is_deep_sharded": false, "services": {"99": true}},
+                {"repo_name": "a", "repo_id": 1, "spec_path": "a", "loading_profile": "a"},
+                {"repo_name": "b", "repo_id": 2, "spec_path": "b", "loading_profile": "b"},
             ],
+            "loading_profiles": {
+                "a": {"services": [3, 99], "deep_sharded": [], "lazy_loading": []},
+                "b": {"services": [99], "deep_sharded": [], "lazy_loading": []},
+            },
         }))?;
         let view = service_view(&deployment, MononokeService::SCS_SERVER, &prod())?;
         assert_eq!(view.manifest.repos.len(), 1);

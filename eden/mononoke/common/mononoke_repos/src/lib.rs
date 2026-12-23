@@ -6,6 +6,7 @@
  */
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -14,6 +15,7 @@ use anyhow::Ok;
 use anyhow::Result;
 use anyhow::bail;
 use arc_swap::ArcSwap;
+use async_trait::async_trait;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 
@@ -23,8 +25,16 @@ pub use crate::slot::RepoSlot;
 
 /// The future is owned rather than borrowing the loader: the load runs on a
 /// task that outlives the call that started it.
+#[async_trait]
 pub trait RepoLoader<R>: Send + Sync {
     fn load(&self, repo_name: String) -> BoxFuture<'static, Result<R>>;
+
+    /// The repo id of the repo called `repo_name`, if this loader serves it
+    /// without anything having added it: [`MononokeRepos::get`] then adds its
+    /// slot and builds it.
+    async fn find(&self, _repo_name: &str) -> Result<Option<i32>> {
+        Ok(None)
+    }
 }
 
 /// Set of repos currently associated with an instance of Mononoke
@@ -66,10 +76,21 @@ impl<R> MononokeRepos<R> {
         self.loader.is_some()
     }
 
+    /// Whether the repo is present here, built or not.
+    pub fn contains(&self, repo_name: &str) -> bool {
+        self.name_to_repo_map.load().contains_key(repo_name)
+    }
+
     /// Get the repo corresponding to the repo-name if the repo
     /// has been loaded for the service/command, else return None.
     pub fn get_by_name(&self, repo_name: &str) -> Option<Arc<R>> {
         self.name_to_repo_map.load().get(repo_name)?.loaded()
+    }
+
+    /// Like [`Self::get_by_name`], but not a read of the repo: for checks,
+    /// which must not keep it from being unloaded as idle.
+    pub fn peek_by_name(&self, repo_name: &str) -> Option<Arc<R>> {
+        self.name_to_repo_map.load().get(repo_name)?.peek_loaded()
     }
 
     /// Get the repo corresponding to the repo-id if the repo
@@ -200,6 +221,21 @@ impl<R> MononokeRepos<R> {
         self.add_or_update_inner(repo_name, repo_id, RepoSlot::lazy(repo_name.to_string()))
     }
 
+    /// Adds a built repo only if the repo is absent: a repo already present,
+    /// built or not, is kept. Returns whether it added the repo.
+    pub fn add_if_absent(&self, repo_name: &str, repo_id: i32, repo: R) -> bool {
+        let _lock = self.update_lock.lock();
+        if self.contains(repo_name) {
+            return false;
+        }
+        self.add_or_update_inner(
+            repo_name,
+            repo_id,
+            RepoSlot::eager(repo_name.to_string(), Arc::new(repo)),
+        );
+        true
+    }
+
     /// Attempts to add a new repo corresponding to the provided repo-name
     /// and repo-id. If a repo already exists for that combination, then
     /// it is replaced by the passed in new repo.
@@ -285,6 +321,15 @@ impl<R> MononokeRepos<R> {
         }
     }
 
+    /// Runs `f` if the repo is absent, while no repo can be added or removed,
+    /// and returns what it returns, for the caller to drop once the collection
+    /// is unlocked. `f` must not call back into this collection: `update_lock`
+    /// is not re-entrant.
+    pub fn if_absent<T>(&self, repo_name: &str, f: impl FnOnce() -> T) -> Option<T> {
+        let _lock = self.update_lock.lock();
+        (!self.contains(repo_name)).then(f)
+    }
+
     /// Method responsible for bulk populating MononokeRepos from an
     /// input iterator of Repos. This method completely discards any previous
     /// repos that were part of MononokeRepos and uses the input to generate
@@ -313,30 +358,11 @@ impl<R> MononokeRepos<R> {
         drop(lock);
     }
 
-    /// Replace a repo only if it is currently present (by name); no-op if absent.
-    /// Prevents a rebuild from resurrecting a repo a concurrent `remove` dropped.
-    /// Returns whether the repo was present (and thus replaced).
-    pub fn reload_if_present(&self, id: i32, name: String, repo: R) -> bool {
-        let lock = self.update_lock.lock();
-        // Presence check under update_lock is atomic vs add/remove/populate.
-        let Some(old_slot) = self.name_to_repo_map.load().get(&name).cloned() else {
-            drop(lock);
-            return false;
-        };
-        let mut id_to_name_map: HashMap<i32, String> =
-            Arc::<_>::unwrap_or_clone(self.id_to_name_map.load().clone());
-        let mut name_to_repo_map: HashMap<String, Arc<RepoSlot<R>>> =
-            Arc::<_>::unwrap_or_clone(self.name_to_repo_map.load().clone());
-        id_to_name_map.insert(id, name.clone());
-        name_to_repo_map.insert(name, Arc::new(old_slot.rebuilt(Arc::new(repo))));
-        self.id_to_name_map.store(Arc::new(id_to_name_map));
-        self.name_to_repo_map.store(Arc::new(name_to_repo_map));
-        drop(lock);
-        true
-    }
-
     /// Concurrent callers for the same repo share a single build, and a caller
     /// that goes away neither cancels nor restarts it.
+    ///
+    /// An absent repo is added as a lazy repo first if the loader finds it
+    /// ([`RepoLoader::find`]).
     ///
     /// `None` covers both "not assigned to this service" and "assigned, but
     /// this collection cannot load anything", deliberately: splitting them
@@ -345,8 +371,17 @@ impl<R> MononokeRepos<R> {
     where
         R: Send + Sync + 'static,
     {
-        let Some(repo_slot) = self.name_to_repo_map.load().get(repo_name).cloned() else {
-            return Ok(None);
+        let repo_slot = match self.name_to_repo_map.load().get(repo_name).cloned() {
+            Some(repo_slot) => repo_slot,
+            None => {
+                let Some(loader) = &self.loader else {
+                    return Ok(None);
+                };
+                let Some(repo_id) = loader.find(repo_name).await? else {
+                    return Ok(None);
+                };
+                self.get_or_add_lazy_slot(repo_name, repo_id)
+            }
         };
 
         if let Some(repo) = repo_slot.loaded() {
@@ -412,8 +447,8 @@ impl<R> MononokeRepos<R> {
     /// Resets a built repo to unbuilt if nothing has read it for `window`
     /// before `now` and nothing outside this collection holds it. The next
     /// `get` builds it again; until then `get_by_name` and `get_by_id` return
-    /// `None`, as for a placeholder. Listing does not count as a read.
-    /// Never unloads without a loader, which nothing could rebuild,
+    /// `None`, as for a placeholder. Listing and rebuild checks do not count
+    /// as reads. Never unloads without a loader, which nothing could rebuild,
     /// nor an eager repo, which its readers may not build again. Call it only
     /// while every reader of the repo goes through `get`.
     /// Returns whether the repo was unloaded.
@@ -425,6 +460,43 @@ impl<R> MononokeRepos<R> {
             return false;
         };
         repo_slot.unload_if_idle(window, now)
+    }
+
+    /// Builds `serving`, the repo built here for `repo_name`, again with
+    /// `build`, and swaps the new repo in. The old repo keeps serving until
+    /// then, and stays if the build fails. `None`, without swapping, unless the
+    /// repo's slot still serves `serving` once the build finishes, and without
+    /// building if it no longer does when called: a rebuild never builds an
+    /// unbuilt repo nor resurrects a removed one, and replaces only the repo
+    /// its caller compared against, never one the repo was added again or
+    /// rebuilt with meanwhile.
+    ///
+    /// Runs on the caller's task, outside the slot's single-flight: there is
+    /// nothing to share, as a built slot has no build in flight.
+    pub async fn rebuild_if_present(
+        &self,
+        repo_name: &str,
+        serving: &Arc<R>,
+        build: impl Future<Output = Result<R>>,
+    ) -> Result<Option<Arc<R>>> {
+        let Some(repo_slot) = self.name_to_repo_map.load().get(repo_name).cloned() else {
+            return Ok(None);
+        };
+        if !repo_slot
+            .peek_loaded()
+            .is_some_and(|current| Arc::ptr_eq(&current, serving))
+        {
+            return Ok(None);
+        }
+
+        let repo = Arc::new(build.await?);
+        let replaced = repo_slot.replace(serving, Arc::clone(&repo));
+        let still_present = self
+            .name_to_repo_map
+            .load()
+            .get(repo_name)
+            .is_some_and(|current| Arc::ptr_eq(current, &repo_slot));
+        Ok((replaced && still_present).then_some(repo))
     }
 }
 

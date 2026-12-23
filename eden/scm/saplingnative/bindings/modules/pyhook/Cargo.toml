@@ -6,14 +6,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 base64 = { version = "0.23.1", features = ["alloc"] }
 blake2 = { version = "0.11.0", features = ["zeroize"] }
 cpython = { version = "0.7.2", features = ["python3-sys"], default-features = false }
-erased-serde = "0.4.11"
+erased-serde = "0.4.12"
 pyio = { version = "0.1.0", path = "../pyio" }
 pyrepo = { version = "0.1.0", path = "../pyrepo" }
 sapling-cpython-ext = { version = "0.1.0", path = "../../../../lib/cpython-ext" }
 sapling-repo = { version = "0.1.0", path = "../../../../lib/repo" }
 sapling-util = { version = "0.2.0", path = "../../../../lib/util" }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }

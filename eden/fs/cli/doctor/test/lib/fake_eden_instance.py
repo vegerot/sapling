@@ -22,6 +22,8 @@ import eden.dirstate
 from eden.fs.cli import mtab, telemetry, version as version_mod
 from eden.fs.cli.config import (
     AbstractEdenInstance,
+    CAS_REPO_TYPE,
+    CasConfig,
     CheckoutConfig,
     configutil,
     EdenCheckout,
@@ -156,7 +158,7 @@ class FakeEdenInstance(AbstractEdenInstance):
         state_dir = self.clients_path / client_name
         assert full_path not in self._checkouts_by_path
         config = CheckoutConfig(
-            backing_repo=backing_repo_path,
+            backing_repo=None if scm_type == CAS_REPO_TYPE else backing_repo_path,
             scm_type=scm_type,
             # pyre-fixme[6]: Expected `str` for 3rd param but got `UUID`.
             guid=uuid.uuid4(),
@@ -170,6 +172,13 @@ class FakeEdenInstance(AbstractEdenInstance):
             use_write_back_cache=False,
             inode_catalog_type=None,
             off_mount_repo_dir=False,
+            cas=CasConfig(
+                manifest_digest="a" * 64 + ":20427",
+                use_case="caf-testing",
+                manifest_type="caf",
+            )
+            if scm_type == CAS_REPO_TYPE
+            else None,
         )
         checkout = FakeCheckout(state_dir=state_dir, config=config, snapshot=snapshot)
         self._checkouts_by_path[full_path] = checkout
@@ -249,6 +258,8 @@ class FakeEdenInstance(AbstractEdenInstance):
         fake_checkout: FakeCheckout,
         dirstate_parent: Union[str, Tuple[str, str], None],
     ) -> None:
+        backing_repo = fake_checkout.config.backing_repo
+        assert backing_repo is not None
         hg_dir = Path(full_path) / ".hg"
         hg_dir.mkdir()
         dirstate_path = hg_dir / "dirstate"
@@ -271,17 +282,15 @@ class FakeEdenInstance(AbstractEdenInstance):
 
         (hg_dir / "hgrc").write_text("# This file simply needs to exist\n")
         (hg_dir / "requires").write_text("eden\nremotefilelog\nrevlogv1\nstore\n")
-        (hg_dir / "sharedpath").write_bytes(
-            bytes(fake_checkout.config.backing_repo / ".hg")
-        )
+        (hg_dir / "sharedpath").write_bytes(bytes(backing_repo / ".hg"))
         (hg_dir / "shared").write_text("bookmarks\n")
         (hg_dir / "bookmarks").touch()
         (hg_dir / "branch").write_text("default\n")
 
-        source = str(fake_checkout.config.backing_repo)
+        source = str(backing_repo)
         fake_repo = FakeHgRepo(source)
         self._hg_repo_by_path[Path(full_path)] = fake_repo
-        self._hg_repo_by_path[fake_checkout.config.backing_repo] = fake_repo
+        self._hg_repo_by_path[backing_repo] = fake_repo
 
     def get_mount_paths(self) -> Iterable[str]:
         return self._checkouts_by_path.keys()

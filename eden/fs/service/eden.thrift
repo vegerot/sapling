@@ -304,6 +304,8 @@ struct MountArgument {
   1: PathString mountPoint;
   2: PathString edenClientPath;
   3: bool readOnly;
+  // Identifies the caller for fetches made over the lifetime of this mount.
+  4: optional ClientRequestInfo cri;
 }
 
 struct UnmountArgument {
@@ -1982,6 +1984,41 @@ struct GetScmStatusParams {
 }
 
 /**
+ * Argument to getScmStatusBetweenRevisionsV2.
+ *
+ * mountPoint - the EdenFS checkout whose repository holds both commits.
+ *
+ * oldHash, newHash - the commits to compare, as in
+ *   getScmStatusBetweenRevisions: a file only in newHash is ADDED.
+ *
+ * includedRoots - paths to limit the status to. A file is reported if it is a
+ *   root or is under one, using the checkout's case sensitivity. Subtrees
+ *   outside the selected roots are not read. An omitted or empty list means
+ *   there is no include restriction; exclusions still apply.
+ *
+ * includedSuffixes - suffixes to limit the reported files to, matched as in
+ *   ChangesSinceV2Params: case-sensitively against the end of the path. An
+ *   omitted or empty list means there is no suffix include restriction.
+ *
+ * excludedRoots - paths whose files are not reported, matched as
+ *   includedRoots. These subtrees are not read. An excluded root takes
+ *   precedence over an included root. An omitted or empty list excludes no
+ *   roots.
+ *
+ * excludedSuffixes - suffixes whose files are not reported, matched as
+ *   includedSuffixes. An omitted or empty list excludes no suffixes.
+ */
+struct GetScmStatusBetweenRevisionsV2Params {
+  1: PathString mountPoint;
+  2: ThriftRootId oldHash;
+  3: ThriftRootId newHash;
+  4: list<PathString> includedRoots;
+  5: list<string> includedSuffixes;
+  6: list<PathString> excludedRoots;
+  7: list<string> excludedSuffixes;
+}
+
+/**
   * BackingStore object type. Caller will response to verify the type of the content
   * matching the parameters passed. Exception will be thrown if type mismatch.
   */
@@ -2368,15 +2405,18 @@ struct PeekCurrentJournalPositionResponse {
  *     ancestor of an included root into or out of root, and a rename of a
  *     directory between includedRoots and a path outside root return
  *     LostChanges with reason UNKNOWN in place of all other changes. The
- *     journal does not list the files under a renamed directory, so EdenFS
- *     cannot tell the caller which files moved.
+ *     journal may not list every file under a renamed directory.
  *   Without root, directory renames are filtered like any other change, so a
  *   rename of an ancestor of an included root is not returned.
  *   On Windows, ProjFS reports a directory rename to EdenFS as a removal of
- *   the old path and additions under the new path, and EdenFS returns those
- *   that pass the filters. When root is set and the rename moves root or an
- *   ancestor of an included root, the rules above apply. DirectoryRenamed
- *   can accompany the filtered changes. LostChanges is returned on its own.
+ *   the old path and additions under the new path. With
+ *   `prjfs:journal-removed-children` enabled, EdenFS also records a removal
+ *   for each child of a materialized directory it removes. An unmaterialized
+ *   directory that matches source control contributes only its own removal.
+ *   EdenFS returns the changes that pass the filters. When root is set and
+ *   the rename moves root or an ancestor of an included root, the rules above
+ *   apply. DirectoryRenamed can accompany the filtered changes. LostChanges
+ *   is returned on its own.
  *
  * sync - how long to wait for pending changes to the working copy to be
  *   recorded before reading the journal. Only used when root is set.
@@ -2935,6 +2975,15 @@ service EdenService extends fb303_core.BaseService {
     1: PathString mountPoint,
     2: ThriftRootId oldHash,
     3: ThriftRootId newHash,
+  ) throws (1: EdenError ex);
+
+  /**
+   * Computes the status between two specified revisions, optionally limited
+   * to some paths and file suffixes. Like getScmStatusBetweenRevisions, this
+   * does not look at the working copy.
+   */
+  GetScmStatusResult getScmStatusBetweenRevisionsV2(
+    1: GetScmStatusBetweenRevisionsV2Params params,
   ) throws (1: EdenError ex);
 
   /**

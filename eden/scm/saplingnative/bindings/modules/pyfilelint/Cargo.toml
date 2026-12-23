@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 cpython = { version = "0.7.2", features = ["python3-sys"], default-features = false }
 filelint = { version = "0.1.0", path = "../../../../lib/filelint" }
 filewalk = { version = "0.1.0", path = "../../../../lib/filewalk" }
@@ -16,5 +16,5 @@ sapling-cpython-ext = { version = "0.1.0", path = "../../../../lib/cpython-ext" 
 sapling-manifest = { version = "0.1.0", path = "../../../../lib/manifest" }
 sapling-revisionstore = { version = "0.1.0", path = "../../../../lib/revisionstore" }
 sapling-types = { version = "0.1.0", path = "../../../../lib/types" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }

@@ -8,6 +8,7 @@
 //! Ephemeral Store
 
 use std::num::NonZeroU32;
+use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +35,7 @@ use mononoke_types::DateTime;
 use mononoke_types::RepositoryId;
 use mononoke_types::Timestamp;
 use sql_ext::SqlConnections;
+use sql_ext::Transaction;
 use sql_ext::mononoke_queries;
 use sql_query_config::SqlQueryConfig;
 use stats::prelude::*;
@@ -233,6 +235,38 @@ mononoke_queries! {
         LIMIT {limit}"
     }
 
+    read SelectBlobRefreshRequests(
+        requested_from: Timestamp,
+        requested_before: Timestamp,
+        after_id: u64,
+        limit: u32,
+    ) -> (BubbleId, Timestamp) {
+        "SELECT id, blob_refresh_requested_at
+        FROM ephemeral_bubbles
+        WHERE blob_refresh_requested_at >= {requested_from}
+        AND blob_refresh_requested_at < {requested_before}
+        AND (blob_refresh_requested_at > {requested_from} OR id > {after_id})
+        ORDER BY blob_refresh_requested_at, id
+        LIMIT {limit}"
+    }
+
+    read SelectBlobRefreshRequestedAt(
+        id: BubbleId,
+    ) -> (Option<Timestamp>,) {
+        "SELECT blob_refresh_requested_at FROM ephemeral_bubbles
+        WHERE id = {id}"
+    }
+
+    write ClearBlobRefreshRequest(
+        id: BubbleId,
+        requested_at: Timestamp,
+    ) {
+        none,
+        "UPDATE ephemeral_bubbles
+        SET blob_refresh_requested_at = NULL
+        WHERE id = {id} AND blob_refresh_requested_at = {requested_at}"
+    }
+
     write UpdateExpired(
         expired: ExpiryStatus,
         id: BubbleId
@@ -250,6 +284,27 @@ mononoke_queries! {
         none,
         "UPDATE ephemeral_bubbles
         SET expires_at={expires_at}
+        WHERE id={id} AND expired = 0"
+    }
+
+    write UpdateBubbleExpirationAndRequestBlobRefresh(
+        expires_at: Timestamp,
+        requested_at: Timestamp,
+        id: BubbleId
+    ) {
+        none,
+        "UPDATE ephemeral_bubbles
+        SET expires_at={expires_at}, blob_refresh_requested_at={requested_at}
+        WHERE id={id} AND expired = 0"
+    }
+
+    write RequestBlobRefresh(
+        requested_at: Timestamp,
+        id: BubbleId
+    ) {
+        none,
+        "UPDATE ephemeral_bubbles
+        SET blob_refresh_requested_at={requested_at}
         WHERE id={id} AND expired = 0"
     }
 
@@ -302,6 +357,19 @@ mononoke_queries! {
 // Approximating a big duration to max chrono duration (~10^11 years) is good enough
 fn to_chrono(duration: Duration) -> ChronoDuration {
     ChronoDuration::from_std(duration).unwrap_or(ChronoDuration::MAX)
+}
+
+async fn request_blob_refresh_in_transaction(
+    txn: Transaction,
+    bubble_id: BubbleId,
+    request_blob_refresh: bool,
+) -> Result<Transaction> {
+    if !request_blob_refresh {
+        return Ok(txn);
+    }
+    let (txn, _res) =
+        RequestBlobRefresh::query_with_transaction(txn, &Timestamp::now(), &bubble_id).await?;
+    Ok(txn)
 }
 
 impl RepoEphemeralStoreInner {
@@ -377,7 +445,12 @@ impl RepoEphemeralStoreInner {
         labels: Vec<String>,
     ) -> Result<()> {
         // Open the bubble to validate if the bubble exists and has not expired.
-        self.open_bubble(ctx, bubble_id).await?;
+        let bubble = self.open_bubble(ctx, bubble_id).await?;
+        let request_blob_refresh = self
+            .blob_refresh_needed_on_label_change(ctx, &bubble, |current| {
+                labels.iter().any(|label| !current.contains(label))
+            })
+            .await?;
         let bubble_labels = labels
             .iter()
             .map(|label| (&bubble_id, label.as_str()))
@@ -385,12 +458,17 @@ impl RepoEphemeralStoreInner {
         // The bubble exists, add labels to it.
         ctx.perf_counters()
             .increment_counter(PerfCounterType::SqlWrites);
-        AddBubbleLabels::query(
-            &self.connections.write_connection,
-            ctx.sql_query_telemetry(),
-            bubble_labels.as_slice(),
-        )
-        .await?;
+        let txn = self
+            .connections
+            .write_connection
+            .start_transaction(ctx.sql_query_telemetry())
+            .await?;
+        let (txn, _res) =
+            AddBubbleLabels::query_with_transaction(txn, bubble_labels.as_slice()).await?;
+        request_blob_refresh_in_transaction(txn, bubble_id, request_blob_refresh)
+            .await?
+            .commit()
+            .await?;
         Ok(())
     }
 
@@ -403,34 +481,45 @@ impl RepoEphemeralStoreInner {
     ) -> Result<()> {
         // Open the bubble to validate if the bubble exists and has not expired.
         let bubble = self.open_bubble(ctx, bubble_id).await?;
+        let request_blob_refresh = self
+            .blob_refresh_needed_on_label_change(ctx, &bubble, |current| {
+                if labels.is_empty() {
+                    !current.is_empty()
+                } else {
+                    labels.iter().any(|label| current.contains(label))
+                }
+            })
+            .await?;
         let labels = labels
             .iter()
             .map(|label| label.as_str())
             .collect::<Vec<_>>();
+        let txn = self
+            .connections
+            .write_connection
+            .start_transaction(ctx.sql_query_telemetry())
+            .await?;
         // The bubble exists, remove labels from it.
-        if labels.is_empty() {
+        let txn = if labels.is_empty() {
             // No input labels were provided. In this case remove_labels should remove all
             // labels associated with the bubble.
             ctx.perf_counters()
                 .increment_counter(PerfCounterType::SqlWrites);
-            DeleteBubbleLabelsById::query(
-                &self.connections.write_connection,
-                ctx.sql_query_telemetry(),
-                &bubble.bubble_id(),
-            )
-            .await?;
+            DeleteBubbleLabelsById::query_with_transaction(txn, &bubble.bubble_id())
+                .await?
+                .0
         } else {
             // Specific labels were provided as input. Only remove those labels.
             ctx.perf_counters()
                 .increment_counter(PerfCounterType::SqlWrites);
-            DeleteBubbleLabels::query(
-                &self.connections.write_connection,
-                ctx.sql_query_telemetry(),
-                &bubble.bubble_id(),
-                labels.as_slice(),
-            )
+            DeleteBubbleLabels::query_with_transaction(txn, &bubble.bubble_id(), labels.as_slice())
+                .await?
+                .0
+        };
+        request_blob_refresh_in_transaction(txn, bubble_id, request_blob_refresh)
+            .await?
+            .commit()
             .await?;
-        }
         Ok(())
     }
 
@@ -580,6 +669,41 @@ impl RepoEphemeralStoreInner {
             }
         };
         Ok(rows.into_iter().map(|b| b.0).collect::<Vec<_>>())
+    }
+
+    async fn bubbles_with_blob_refresh_requested(
+        &self,
+        ctx: &CoreContext,
+        start: Timestamp,
+        end: Timestamp,
+        page_size: NonZeroU32,
+    ) -> Result<Vec<BubbleId>> {
+        let mut bubble_ids = Vec::new();
+        let mut requested_from = start;
+        let mut after_id = 0;
+        loop {
+            ctx.perf_counters()
+                .increment_counter(PerfCounterType::SqlReadsReplica);
+            let rows = SelectBlobRefreshRequests::query(
+                &self.connections.read_connection,
+                ctx.sql_query_telemetry(),
+                &requested_from,
+                &end,
+                &after_id,
+                &page_size.get(),
+            )
+            .await?;
+            let is_last_page = rows.len() < usize::try_from(page_size.get())?;
+            let Some(&(last_id, last_requested_at)) = rows.last() else {
+                return Ok(bubble_ids);
+            };
+            bubble_ids.extend(rows.into_iter().map(|(bubble_id, _)| bubble_id));
+            if is_last_page {
+                return Ok(bubble_ids);
+            }
+            requested_from = last_requested_at;
+            after_id = NonZeroU64::from(last_id).get();
+        }
     }
 
     async fn keys_in_bubble(
@@ -836,16 +960,28 @@ impl RepoEphemeralStoreInner {
 
         // Only perform the database update if the new expiration time is different from the current one
         if new_db_expires_at != db_current_expires_at {
+            let request_blob_refresh = self.blob_refresh_needed_on_extend(ctx, &bubble).await?;
             // This query will only update active bubbles (expired = 0)
             ctx.perf_counters()
                 .increment_counter(PerfCounterType::SqlWrites);
-            let result = UpdateBubbleExpiration::query(
-                &self.connections.write_connection,
-                ctx.sql_query_telemetry(),
-                &Timestamp::from(new_db_expires_at),
-                &bubble_id,
-            )
-            .await?;
+            let result = if request_blob_refresh {
+                UpdateBubbleExpirationAndRequestBlobRefresh::query(
+                    &self.connections.write_connection,
+                    ctx.sql_query_telemetry(),
+                    &Timestamp::from(new_db_expires_at),
+                    &Timestamp::from(now),
+                    &bubble_id,
+                )
+                .await?
+            } else {
+                UpdateBubbleExpiration::query(
+                    &self.connections.write_connection,
+                    ctx.sql_query_telemetry(),
+                    &Timestamp::from(new_db_expires_at),
+                    &bubble_id,
+                )
+                .await?
+            };
 
             // Check if any rows were actually updated
             if result.affected_rows() == 0 {
@@ -863,6 +999,53 @@ impl RepoEphemeralStoreInner {
                 db_current_expires_at,
             )))
         }
+    }
+
+    async fn blob_refresh_needed_on_extend(
+        &self,
+        ctx: &CoreContext,
+        bubble: &Bubble,
+    ) -> Result<bool> {
+        if !bubble.blob_ttl_enabled() {
+            return Ok(false);
+        }
+        Ok(self
+            .read_bubble_labels_from_master(ctx, bubble.bubble_id())
+            .await?
+            .is_empty())
+    }
+
+    async fn blob_refresh_needed_on_label_change(
+        &self,
+        ctx: &CoreContext,
+        bubble: &Bubble,
+        changes_labels: impl FnOnce(&[String]) -> bool,
+    ) -> Result<bool> {
+        if !bubble.blob_ttl_enabled() {
+            return Ok(false);
+        }
+        let current_labels = self
+            .read_bubble_labels_from_master(ctx, bubble.bubble_id())
+            .await?;
+        Ok(changes_labels(&current_labels))
+    }
+
+    async fn read_bubble_labels_from_master(
+        &self,
+        ctx: &CoreContext,
+        bubble_id: BubbleId,
+    ) -> Result<Vec<String>> {
+        ctx.perf_counters()
+            .increment_counter(PerfCounterType::SqlReadsMaster);
+        Ok(SelectBubbleLabelsById::query(
+            &self.connections.read_master_connection,
+            ctx.sql_query_telemetry(),
+            &bubble_id,
+        )
+        .await?
+        .into_iter()
+        .map(|l| l.0)
+        .collect())
     }
 
     async fn open_bubble_from_master(
@@ -883,17 +1066,7 @@ impl RepoEphemeralStoreInner {
         else {
             return Ok(None);
         };
-        ctx.perf_counters()
-            .increment_counter(PerfCounterType::SqlReadsMaster);
-        let labels = SelectBubbleLabelsById::query(
-            &self.connections.read_master_connection,
-            ctx.sql_query_telemetry(),
-            &bubble_id,
-        )
-        .await?
-        .into_iter()
-        .map(|l| l.0)
-        .collect::<Vec<_>>();
+        let labels = self.read_bubble_labels_from_master(ctx, bubble_id).await?;
         Ok(Some(Bubble::new(
             bubble_id,
             DateTime::from(db_expires_at) + self.bubble_expiration_grace,
@@ -965,6 +1138,50 @@ impl RepoEphemeralStoreInner {
             keys_updated,
             keys_absent,
         })
+    }
+
+    async fn refresh_requested_blob_expiry(
+        &self,
+        ctx: &CoreContext,
+        bubble_id: BubbleId,
+        concurrency: NonZeroUsize,
+        retry_policy: ExpiryUpdateRetry,
+    ) -> Result<Option<RefreshBlobExpiryOutcome>> {
+        ctx.perf_counters()
+            .increment_counter(PerfCounterType::SqlReadsMaster);
+        let rows = SelectBlobRefreshRequestedAt::query(
+            &self.connections.read_master_connection,
+            ctx.sql_query_telemetry(),
+            &bubble_id,
+        )
+        .await?;
+        let Some((Some(requested_at),)) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let outcome = self
+            .refresh_blob_expiry(ctx, bubble_id, concurrency, retry_policy)
+            .await?;
+        self.clear_blob_refresh_request(ctx, bubble_id, requested_at)
+            .await?;
+        Ok(Some(outcome))
+    }
+
+    async fn clear_blob_refresh_request(
+        &self,
+        ctx: &CoreContext,
+        bubble_id: BubbleId,
+        requested_at: Timestamp,
+    ) -> Result<()> {
+        ctx.perf_counters()
+            .increment_counter(PerfCounterType::SqlWrites);
+        ClearBlobRefreshRequest::query(
+            &self.connections.write_connection,
+            ctx.sql_query_telemetry(),
+            &bubble_id,
+            &requested_at,
+        )
+        .await?;
+        Ok(())
     }
 }
 
@@ -1086,6 +1303,18 @@ impl RepoEphemeralStore {
     ) -> Result<Vec<BubbleId>> {
         self.inner()?
             .get_expired_bubbles(ctx, expiry_offset, max_bubbles)
+            .await
+    }
+
+    pub async fn bubbles_with_blob_refresh_requested(
+        &self,
+        ctx: &CoreContext,
+        start: Timestamp,
+        end: Timestamp,
+        page_size: NonZeroU32,
+    ) -> Result<Vec<BubbleId>> {
+        self.inner()?
+            .bubbles_with_blob_refresh_requested(ctx, start, end, page_size)
             .await
     }
 
@@ -1221,6 +1450,18 @@ impl RepoEphemeralStore {
             .refresh_blob_expiry(ctx, bubble_id, concurrency, retry_policy)
             .await
     }
+
+    pub async fn refresh_requested_blob_expiry(
+        &self,
+        ctx: &CoreContext,
+        bubble_id: BubbleId,
+        concurrency: NonZeroUsize,
+        retry_policy: ExpiryUpdateRetry,
+    ) -> Result<Option<RefreshBlobExpiryOutcome>> {
+        self.inner()?
+            .refresh_requested_blob_expiry(ctx, bubble_id, concurrency, retry_policy)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -1282,6 +1523,11 @@ mod test {
     mononoke_queries! {
         read CountBubbleHgMappingRows(bubble_id: BubbleId) -> (u64) {
             "SELECT COUNT(*) FROM ephemeral_bubble_hg_mapping WHERE bubble_id = {bubble_id}"
+        }
+
+        write SetBlobRefreshRequestedAt(id: BubbleId, requested_at: Timestamp) {
+            none,
+            "UPDATE ephemeral_bubbles SET blob_refresh_requested_at = {requested_at} WHERE id = {id}"
         }
     }
 
@@ -4201,6 +4447,47 @@ mod test {
     }
 
     #[mononoke::fbinit_test]
+    async fn refresh_blob_expiry_twice_keeps_expiry_test(fb: FacebookInit) -> Result<()> {
+        let (ctx, memblob, repo_blobstore, eph) = bootstrap_with_memblob(
+            fb,
+            Duration::from_hours(24),
+            Duration::from_hours(6),
+            BubbleDeletionMode::MarkAndDelete,
+        )?;
+
+        with_ttl_rollout(true, async {
+            let bubble = eph.create_bubble(&ctx, None, vec![]).await?;
+            put_test_keys(&ctx, &bubble, &repo_blobstore, 3).await?;
+            eph.extend_bubble_ttl(&ctx, bubble.bubble_id(), Some(Duration::from_hours(48)))
+                .await?;
+            let reopened = eph.open_bubble(&ctx, bubble.bubble_id()).await?;
+            let expected = BlobExpiry::AtUnixSeconds(reopened.blob_expires_at().timestamp_secs());
+
+            let first = refresh(&ctx, &eph, bubble.bubble_id()).await?;
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let second = refresh(&ctx, &eph, bubble.bubble_id()).await?;
+
+            let refreshed = RefreshBlobExpiryOutcome::Refreshed {
+                expiry: expected,
+                keys_updated: 3,
+                keys_absent: 0,
+            };
+            assert_eq!(
+                (first, second),
+                (refreshed, refreshed),
+                "Both refreshes should apply the same expiry, taken from the DB rather than from the time of the refresh"
+            );
+            assert_eq!(
+                expiries_in_bubble(&ctx, &memblob, bubble.bubble_id()).await?,
+                vec![Some(expected); 3],
+                "Refreshing again should leave every key at the expiry of the first refresh"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[mononoke::fbinit_test]
     async fn refresh_blob_expiry_labelled_bubble_never_expires_test(
         fb: FacebookInit,
     ) -> Result<()> {
@@ -4565,6 +4852,483 @@ mod test {
                 && message.contains("Injected expiry update failure"),
             "The error should keep both the expiry update and presence check failures, got {message}"
         );
+        Ok(())
+    }
+
+    async fn request_blob_refresh_at(
+        ctx: &CoreContext,
+        eph: &RepoEphemeralStore,
+        bubble_id: BubbleId,
+        requested_at_secs: i64,
+    ) -> Result<()> {
+        SetBlobRefreshRequestedAt::query(
+            &eph.inner()?.connections.write_connection,
+            ctx.sql_query_telemetry(),
+            &bubble_id,
+            &Timestamp::from_timestamp_secs(requested_at_secs),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn bubbles_with_blob_refresh_requested_pages_through_window_test(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        let (ctx, _, _, eph) = bootstrap(
+            fb,
+            Duration::from_hours(24),
+            Duration::from_hours(6),
+            BubbleDeletionMode::MarkAndDelete,
+        )?;
+        let mut bubble_ids = Vec::new();
+        for _ in 0..8 {
+            bubble_ids.push(eph.create_bubble(&ctx, None, vec![]).await?.bubble_id());
+        }
+        let requested_at_secs = [99, 100, 150, 150, 150, 199, 200];
+        for (bubble_id, secs) in bubble_ids.iter().zip(requested_at_secs) {
+            request_blob_refresh_at(&ctx, &eph, *bubble_id, secs).await?;
+        }
+
+        for page_size in [1, 2, 3, 5, 100] {
+            let selected = eph
+                .bubbles_with_blob_refresh_requested(
+                    &ctx,
+                    Timestamp::from_timestamp_secs(100),
+                    Timestamp::from_timestamp_secs(200),
+                    NonZeroU32::new(page_size).expect("page sizes are non-zero"),
+                )
+                .await?;
+            assert_eq!(
+                selected,
+                bubble_ids[1..6].to_vec(),
+                "With pages of {page_size}, every bubble requested from the window start up to but excluding its end should be returned once, ordered by request time and then id; bubbles requested before or at the end of the window, or never, should not"
+            );
+        }
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn bubbles_with_blob_refresh_requested_includes_expired_bubbles_test(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        let (ctx, _, _, eph) = bootstrap(
+            fb,
+            Duration::from_hours(24),
+            Duration::from_hours(6),
+            BubbleDeletionMode::MarkOnly,
+        )?;
+        let bubble_id = eph.create_bubble(&ctx, None, vec![]).await?.bubble_id();
+        request_blob_refresh_at(&ctx, &eph, bubble_id, 150).await?;
+        eph.delete_bubble(&ctx, bubble_id).await?;
+
+        let selected = eph
+            .bubbles_with_blob_refresh_requested(
+                &ctx,
+                Timestamp::from_timestamp_secs(100),
+                Timestamp::from_timestamp_secs(200),
+                NonZeroU32::new(10).expect("10 is non-zero"),
+            )
+            .await?;
+
+        assert_eq!(
+            selected,
+            vec![bubble_id],
+            "A bubble that expired after its refresh was requested should still be returned, so its blobs are expired too"
+        );
+        Ok(())
+    }
+
+    async fn blob_refresh_requested_at(
+        ctx: &CoreContext,
+        eph: &RepoEphemeralStore,
+        bubble_id: BubbleId,
+    ) -> Result<Option<Timestamp>> {
+        let rows = SelectBlobRefreshRequestedAt::query(
+            &eph.inner()?.connections.read_master_connection,
+            ctx.sql_query_telemetry(),
+            &bubble_id,
+        )
+        .await?;
+        Ok(rows.into_iter().next().and_then(|row| row.0))
+    }
+
+    async fn refresh_requested(
+        ctx: &CoreContext,
+        eph: &RepoEphemeralStore,
+        bubble_id: BubbleId,
+    ) -> Result<Option<RefreshBlobExpiryOutcome>> {
+        eph.refresh_requested_blob_expiry(
+            ctx,
+            bubble_id,
+            NonZeroUsize::new(10).expect("10 is non-zero"),
+            ExpiryUpdateRetry::default(),
+        )
+        .await
+    }
+
+    #[mononoke::fbinit_test]
+    async fn refresh_requested_blob_expiry_clears_request_test(fb: FacebookInit) -> Result<()> {
+        let (ctx, memblob, repo_blobstore, eph) = bootstrap_with_memblob(
+            fb,
+            Duration::from_hours(24),
+            Duration::from_hours(6),
+            BubbleDeletionMode::MarkAndDelete,
+        )?;
+
+        with_ttl_rollout(true, async {
+            let bubble = eph.create_bubble(&ctx, None, vec![]).await?;
+            put_test_keys(&ctx, &bubble, &repo_blobstore, 3).await?;
+            eph.extend_bubble_ttl(&ctx, bubble.bubble_id(), Some(Duration::from_hours(48)))
+                .await?;
+            request_blob_refresh_at(&ctx, &eph, bubble.bubble_id(), 150).await?;
+            let reopened = eph.open_bubble(&ctx, bubble.bubble_id()).await?;
+            let expected = BlobExpiry::AtUnixSeconds(reopened.blob_expires_at().timestamp_secs());
+
+            let outcome = refresh_requested(&ctx, &eph, bubble.bubble_id()).await?;
+
+            assert_eq!(
+                outcome,
+                Some(RefreshBlobExpiryOutcome::Refreshed {
+                    expiry: expected,
+                    keys_updated: 3,
+                    keys_absent: 0,
+                }),
+                "A requested refresh should update every key"
+            );
+            assert_eq!(
+                expiries_in_bubble(&ctx, &memblob, bubble.bubble_id()).await?,
+                vec![Some(expected); 3],
+                "Every key should carry the extended expiry"
+            );
+            assert_eq!(
+                blob_refresh_requested_at(&ctx, &eph, bubble.bubble_id()).await?,
+                None,
+                "The request should be cleared once the refresh succeeded"
+            );
+            assert!(
+                eph.bubbles_with_blob_refresh_requested(
+                    &ctx,
+                    Timestamp::from_timestamp_secs(100),
+                    Timestamp::from_timestamp_secs(200),
+                    NonZeroU32::new(10).expect("10 is non-zero"),
+                )
+                .await?
+                .is_empty(),
+                "A later run over the same window should not pick the refreshed bubble again"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[mononoke::fbinit_test]
+    async fn refresh_requested_blob_expiry_skips_unrequested_bubble_test(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        let (ctx, memblob, repo_blobstore, eph) = bootstrap_with_memblob(
+            fb,
+            Duration::from_hours(24),
+            Duration::from_hours(6),
+            BubbleDeletionMode::MarkAndDelete,
+        )?;
+
+        with_ttl_rollout(true, async {
+            let bubble = eph.create_bubble(&ctx, None, vec![]).await?;
+            put_test_keys(&ctx, &bubble, &repo_blobstore, 3).await?;
+            let written = BlobExpiry::AtUnixSeconds(bubble.blob_expires_at().timestamp_secs());
+            eph.extend_bubble_ttl(&ctx, bubble.bubble_id(), Some(Duration::from_hours(48)))
+                .await?;
+            let requested_at = blob_refresh_requested_at(&ctx, &eph, bubble.bubble_id())
+                .await?
+                .ok_or_else(|| anyhow!("The extend should have requested a blob refresh"))?;
+            eph.inner()?
+                .clear_blob_refresh_request(&ctx, bubble.bubble_id(), requested_at)
+                .await?;
+
+            let outcome = refresh_requested(&ctx, &eph, bubble.bubble_id()).await?;
+
+            assert_eq!(
+                outcome, None,
+                "A bubble without a pending request, for example one an earlier run already refreshed, should be skipped"
+            );
+            assert_eq!(
+                expiries_in_bubble(&ctx, &memblob, bubble.bubble_id()).await?,
+                vec![Some(written); 3],
+                "A skipped bubble's keys should keep the expiry they were written with"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[mononoke::fbinit_test]
+    async fn clear_blob_refresh_request_keeps_newer_request_test(fb: FacebookInit) -> Result<()> {
+        let (ctx, _, _, eph) = bootstrap(
+            fb,
+            Duration::from_hours(24),
+            Duration::from_hours(6),
+            BubbleDeletionMode::MarkAndDelete,
+        )?;
+        let bubble_id = eph.create_bubble(&ctx, None, vec![]).await?.bubble_id();
+        request_blob_refresh_at(&ctx, &eph, bubble_id, 150).await?;
+
+        eph.inner()?
+            .clear_blob_refresh_request(&ctx, bubble_id, Timestamp::from_timestamp_secs(140))
+            .await?;
+
+        assert_eq!(
+            blob_refresh_requested_at(&ctx, &eph, bubble_id).await?,
+            Some(Timestamp::from_timestamp_secs(150)),
+            "Clearing with the time of an older request should leave a request made while a refresh was running pending for the next run"
+        );
+
+        eph.inner()?
+            .clear_blob_refresh_request(&ctx, bubble_id, Timestamp::from_timestamp_secs(150))
+            .await?;
+
+        assert_eq!(
+            blob_refresh_requested_at(&ctx, &eph, bubble_id).await?,
+            None,
+            "Clearing with the time that was read should clear the request"
+        );
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn refresh_requested_blob_expiry_skips_missing_bubble_test(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        let (ctx, _, _, eph) = bootstrap(
+            fb,
+            Duration::from_hours(24),
+            Duration::from_hours(6),
+            BubbleDeletionMode::MarkAndDelete,
+        )?;
+        let missing =
+            BubbleId::try_from(1_000_000_i64).map_err(|()| anyhow!("Invalid bubble id"))?;
+
+        let outcome = refresh_requested(&ctx, &eph, missing).await?;
+
+        assert_eq!(
+            outcome, None,
+            "A bubble whose row is gone has no request to act on; GC removes the row only after deleting its blobs"
+        );
+        Ok(())
+    }
+
+    fn bootstrap_for_refresh_requests(
+        fb: FacebookInit,
+    ) -> Result<(CoreContext, RepoEphemeralStore)> {
+        let (ctx, _, _, eph) = bootstrap(
+            fb,
+            Duration::from_mins(1),
+            Duration::from_secs(30),
+            BubbleDeletionMode::MarkAndDelete,
+        )?;
+        Ok((ctx, eph))
+    }
+
+    #[mononoke::fbinit_test]
+    async fn extend_ttl_bubble_requests_blob_refresh_test(fb: FacebookInit) -> Result<()> {
+        let (ctx, eph) = bootstrap_for_refresh_requests(fb)?;
+
+        with_ttl_rollout(true, async {
+            let bubble_id = eph.create_bubble(&ctx, None, vec![]).await?.bubble_id();
+            assert_eq!(
+                blob_refresh_requested_at(&ctx, &eph, bubble_id).await?,
+                None,
+                "A new bubble should not request a blob refresh"
+            );
+
+            let before = Timestamp::now();
+            let outcome = eph
+                .extend_bubble_ttl(&ctx, bubble_id, Some(Duration::from_mins(2)))
+                .await?;
+            let after = Timestamp::now();
+
+            assert!(
+                matches!(outcome, ExtendBubbleTtlOutcome::Extended(_)),
+                "The extend should move the expiry, got {outcome:?}"
+            );
+            let requested_at = blob_refresh_requested_at(&ctx, &eph, bubble_id)
+                .await?
+                .ok_or_else(|| anyhow!("Extending a TTL bubble should request a blob refresh"))?;
+            assert!(
+                before <= requested_at && requested_at <= after,
+                "The request should carry the time of the extend, got {requested_at:?} outside {before:?}..={after:?}"
+            );
+            assert_eq!(
+                eph.bubbles_with_blob_refresh_requested(
+                    &ctx,
+                    before,
+                    Timestamp::from_timestamp_nanos(after.timestamp_nanos() + 1),
+                    NonZeroU32::new(10).expect("10 is non-zero"),
+                )
+                .await?,
+                vec![bubble_id],
+                "The extended bubble should be picked up by a window around the extend"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[mononoke::fbinit_test]
+    async fn extend_without_expiry_change_requests_no_blob_refresh_test(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        let (ctx, eph) = bootstrap_for_refresh_requests(fb)?;
+
+        with_ttl_rollout(true, async {
+            let bubble_id = eph.create_bubble(&ctx, None, vec![]).await?.bubble_id();
+
+            let outcome = eph
+                .extend_bubble_ttl(&ctx, bubble_id, Some(Duration::from_secs(10)))
+                .await?;
+
+            assert!(
+                matches!(outcome, ExtendBubbleTtlOutcome::NotChanged(_)),
+                "A shorter duration should leave the expiry unchanged, got {outcome:?}"
+            );
+            assert_eq!(
+                blob_refresh_requested_at(&ctx, &eph, bubble_id).await?,
+                None,
+                "An extend that does not move the expiry should not request a blob refresh"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[mononoke::fbinit_test]
+    async fn extend_labelled_ttl_bubble_requests_no_blob_refresh_test(
+        fb: FacebookInit,
+    ) -> Result<()> {
+        let (ctx, eph) = bootstrap_for_refresh_requests(fb)?;
+
+        with_ttl_rollout(true, async {
+            let bubble_id = eph
+                .create_bubble(&ctx, None, vec!["keep".to_string()])
+                .await?
+                .bubble_id();
+
+            eph.extend_bubble_ttl(&ctx, bubble_id, Some(Duration::from_mins(2)))
+                .await?;
+
+            assert_eq!(
+                blob_refresh_requested_at(&ctx, &eph, bubble_id).await?,
+                None,
+                "The blobs of a labelled bubble never expire, so extending it should not request a blob refresh"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[mononoke::fbinit_test]
+    async fn extend_regular_bubble_requests_no_blob_refresh_test(fb: FacebookInit) -> Result<()> {
+        let (ctx, eph) = bootstrap_for_refresh_requests(fb)?;
+
+        with_ttl_rollout(false, async {
+            let bubble_id = eph.create_bubble(&ctx, None, vec![]).await?.bubble_id();
+
+            eph.extend_bubble_ttl(&ctx, bubble_id, Some(Duration::from_mins(2)))
+                .await?;
+
+            assert_eq!(
+                blob_refresh_requested_at(&ctx, &eph, bubble_id).await?,
+                None,
+                "The blobs of a regular bubble carry no expiry, so extending it should not request a blob refresh"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[mononoke::fbinit_test]
+    async fn label_changes_request_blob_refresh_test(fb: FacebookInit) -> Result<()> {
+        let (ctx, eph) = bootstrap_for_refresh_requests(fb)?;
+        let cases: [(&str, bool, &[&str], bool, &[&str], bool); 8] = [
+            ("adding a new label", true, &[], true, &["a"], true),
+            ("adding another new label", true, &["a"], true, &["b"], true),
+            (
+                "adding a label the bubble has",
+                true,
+                &["a"],
+                true,
+                &["a"],
+                false,
+            ),
+            (
+                "removing a label the bubble has",
+                true,
+                &["a"],
+                false,
+                &["a"],
+                true,
+            ),
+            (
+                "removing a label the bubble lacks",
+                true,
+                &["a"],
+                false,
+                &["b"],
+                false,
+            ),
+            (
+                "removing all labels of a labelled bubble",
+                true,
+                &["a"],
+                false,
+                &[],
+                true,
+            ),
+            (
+                "removing all labels of an unlabelled bubble",
+                true,
+                &[],
+                false,
+                &[],
+                false,
+            ),
+            (
+                "adding a label to a regular bubble",
+                false,
+                &[],
+                true,
+                &["a"],
+                false,
+            ),
+        ];
+
+        for (description, ttl_bubble, initial, add, change, expect_request) in cases {
+            let requested_at = with_ttl_rollout(ttl_bubble, async {
+                let to_strings = |labels: &[&str]| -> Vec<String> {
+                    labels.iter().map(|label| label.to_string()).collect()
+                };
+                let bubble_id = eph
+                    .create_bubble(&ctx, None, to_strings(initial))
+                    .await?
+                    .bubble_id();
+                if add {
+                    eph.add_bubble_labels(&ctx, bubble_id, to_strings(change))
+                        .await?;
+                } else {
+                    eph.remove_bubble_labels(&ctx, bubble_id, to_strings(change))
+                        .await?;
+                }
+                blob_refresh_requested_at(&ctx, &eph, bubble_id).await
+            })
+            .await?;
+
+            assert_eq!(
+                requested_at.is_some(),
+                expect_request,
+                "{description} should {}request a blob refresh",
+                if expect_request { "" } else { "not " }
+            );
+        }
         Ok(())
     }
 

@@ -12,7 +12,7 @@ name = "mononoke_types_test"
 path = "test/main.rs"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 ascii = "1.1.0"
 async-recursion = "1.2.0"
 async-stream = "0.3"
@@ -23,14 +23,14 @@ blake2 = { version = "0.11.0", features = ["zeroize"] }
 blobstore = { version = "0.1.0", path = "../blobstore" }
 borrowed = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 bounded_traversal = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
-bytes = { version = "1.12.1", features = ["serde"] }
-chrono = { version = "0.4.45", features = ["clock", "serde", "std"], default-features = false }
+bytes = { version = "1.12.2", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["clock", "serde", "std"], default-features = false }
 chrono-english = "0.2.1"
 cloned = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 context = { version = "0.1.0", path = "../servers/slapi/slapi_server/context" }
 derivative = "2.2"
 derived_data_type_if = { version = "0.1.0", path = "../derived_data/if" }
-faster-hex = "2.0.0"
+faster-hex = "2.1.0"
 fbthrift = { version = "0.0.1", git = "https://github.com/facebook/fbthrift.git", branch = "main" }
 fn-error-context = "0.2"
 futures = { version = "0.3.34", features = ["async-await", "compat"] }
@@ -39,7 +39,7 @@ gix-date = "0.19.0"
 gix-hash = { version = "0.29.0", features = ["sha1"] }
 gix-object = "0.67.0"
 hex = { version = "0.4.3", features = ["alloc"] }
-itertools = "0.15.0"
+itertools = "0.16.0"
 lfs_protocol = { version = "0.1.0", path = "../common/lfs_protocol" }
 maplit = "1.0"
 mononoke_macros = { version = "0.1.0", path = "../common/mononoke_macros" }
@@ -47,20 +47,20 @@ mononoke_types_serialization = { version = "0.1.0", path = "serialization" }
 nonzero_ext = "0.3.0"
 quickcheck = "1.1"
 quickcheck_arbitrary_derive = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
-regex = "1.13.1"
+regex = "1.13.2"
 rustix = { version = "1.1.6", features = ["event", "fs", "mm", "mount", "net", "pipe", "process", "thread", "time", "use-libc"] }
 sapling-edenapi_types = { version = "0.1.0", path = "../../scm/lib/edenapi/types" }
 sapling-xdiff = { version = "0.1.0", path = "../../scm/lib/xdiff" }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_derive = "1.0.229"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_derive = "1.0.230"
 sha1 = "0.11.0"
-smallvec = { version = "1.16.5", features = ["const_generics", "impl_bincode", "serde", "specialization", "union", "write"] }
+smallvec = { version = "1.16.7", features = ["const_generics", "impl_bincode", "serde", "specialization", "union", "write"] }
 sorted_vector_map = { version = "0.2.1", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 sql = { version = "0.1.0", git = "https://github.com/facebookexperimental/rust-shed.git", branch = "main" }
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
 thrift_convert = { version = "0.1.0", path = "../common/thrift_convert" }
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
 vec_map = "0.8"
 
 [dev-dependencies]
@@ -80,10 +80,10 @@ rand = "0.10.3"
 repo_blobstore = { version = "0.1.0", path = "../repo_attributes/repo_blobstore" }
 repo_derived_data = { version = "0.1.0", path = "../repo_attributes/repo_derived_data" }
 repo_identity = { version = "0.1.0", path = "../repo_attributes/repo_identity" }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 test_repo_factory = { version = "0.1.0", path = "../repo_factory/test_repo_factory" }
 tests_utils = { version = "0.1.0", path = "../tests/utils" }
-tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.55.0", features = ["full", "test-util", "tracing"] }
 
 [lints]
 workspace = true

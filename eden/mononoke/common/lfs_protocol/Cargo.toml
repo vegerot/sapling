@@ -8,18 +8,18 @@ edition = "2024"
 license = "GPLv2+"
 
 [dependencies]
-anyhow = "1.0.104"
-faster-hex = "2.0.0"
-http = "1.5.0"
+anyhow = "1.0.105"
+faster-hex = "2.1.0"
+http = "1.6.0"
 mime = "0.3.18"
 quickcheck = "1.1"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 
 [dev-dependencies]
 assert_matches = "1.5"
 maplit = "1.0"
 mononoke_macros = { version = "0.1.0", path = "../mononoke_macros" }
-serde_json = { version = "1.0.154", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 
 [lints]
 workspace = true

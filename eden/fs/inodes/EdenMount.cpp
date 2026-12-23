@@ -8,7 +8,12 @@
 #include "eden/fs/inodes/EdenMount.h"
 
 #include <boost/filesystem.hpp>
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
 #include <folly/ExceptionWrapper.h>
+#ifdef EDEN_HAVE_FSKIT
+#include "eden/fs/fskit/rpc/FSKitRpcChannel.h" // @manual
+#endif
 #include <folly/FBString.h>
 #include <folly/File.h>
 #include <folly/chrono/Conv.h>
@@ -235,7 +240,14 @@ std::shared_ptr<EdenMount> EdenMount::create(
     std::unique_ptr<Journal> journal,
     EdenStatsPtr stats,
     std::optional<InodeCatalogType> inodeCatalogType,
-    std::shared_ptr<WalkDetector> walkDetector) {
+    std::shared_ptr<WalkDetector> walkDetector,
+    ObjectFetchContext::RequestInfo requestInfo) {
+  if (requestInfo.empty()) {
+    requestInfo = {
+        {ObjectFetchContext::kClientCorrelator,
+         boost::uuids::to_string(boost::uuids::random_generator{}())},
+        {ObjectFetchContext::kClientEntryPoint, "edenfs"}};
+  }
   return std::shared_ptr<EdenMount>{
       new EdenMount{
           std::move(config),
@@ -245,7 +257,9 @@ std::shared_ptr<EdenMount> EdenMount::create(
           std::move(journal),
           std::move(stats),
           std::move(inodeCatalogType),
-          std::move(walkDetector)},
+          std::move(walkDetector),
+          std::make_shared<const ObjectFetchContext::RequestInfo>(
+              std::move(requestInfo))},
       EdenMountDeleter{}};
 }
 
@@ -263,8 +277,10 @@ EdenMount::EdenMount(
     std::unique_ptr<Journal> journal,
     EdenStatsPtr stats,
     std::optional<InodeCatalogType> inodeCatalogType,
-    std::shared_ptr<WalkDetector> walkDetector)
+    std::shared_ptr<WalkDetector> walkDetector,
+    ObjectFetchContext::RequestInfoPtr mountRequestInfo)
     : checkoutConfig_{std::move(checkoutConfig)},
+      mountRequestInfo_{std::move(mountRequestInfo)},
       serverState_{std::move(serverState)},
 #ifdef _WIN32
       invalidationExecutor_{std::make_shared<UnboundedQueueExecutor>(
@@ -359,6 +375,15 @@ InodeCatalogType EdenMount::getInodeCatalogType(
       });
 }
 
+ObjectFetchContextPtr EdenMount::mountFetchContext(
+    ObjectFetchContext::StaticCauseDetail detail) const {
+  return makeRefPtr<StatsFetchContext>(
+      std::nullopt,
+      ObjectFetchContext::Cause::Unknown,
+      detail,
+      mountRequestInfo_.get());
+}
+
 ImmediateFuture<folly::Unit> EdenMount::initializeImpl(
     OverlayChecker::ProgressCallback&& progressCallback,
     const std::optional<SerializedInodeMap>& takeover) {
@@ -367,7 +392,7 @@ ImmediateFuture<folly::Unit> EdenMount::initializeImpl(
       parentCommit.getLastCheckoutId(ParentCommit::RootIdPreference::To)
           .value();
 
-  static auto context = ObjectFetchContext::getNullContextWithCauseDetail(
+  auto context = mountFetchContext(
       ObjectFetchContext::StaticCauseDetail::fromLiteral(
           "EdenMount::initialize"));
   // With mount:mount-without-root-tree, the root inode comes from the
@@ -379,7 +404,7 @@ ImmediateFuture<folly::Unit> EdenMount::initializeImpl(
   return serverState_->getFaultInjector()
       .checkAsync("mount", getPath().view())
       .thenValue(
-          [this, parent, withoutRootTree](
+          [this, parent, withoutRootTree, context = context.copy()](
               auto&&) -> ImmediateFuture<std::shared_ptr<const Tree>> {
             if (withoutRootTree) {
               return std::shared_ptr<const Tree>{};
@@ -392,6 +417,7 @@ ImmediateFuture<folly::Unit> EdenMount::initializeImpl(
       .thenValue(
           [this,
            progressCallback = std::move(progressCallback),
+           context = std::move(context),
            parent,
            parentCommit](std::shared_ptr<const Tree> parentTree) mutable {
             ParentCommitState::CheckoutState checkoutState =
@@ -424,7 +450,7 @@ ImmediateFuture<folly::Unit> EdenMount::initializeImpl(
                     serverState_->getReloadableConfig(),
                     getPath(),
                     std::move(progressCallback),
-                    [this](
+                    [this, context = std::move(context)](
                         const std::shared_ptr<const Tree>& parentTree,
                         RelativePathPiece path) {
                       return parentTree ? ::facebook::eden::getTreeOrTreeEntry(
@@ -463,7 +489,7 @@ ImmediateFuture<folly::Unit> EdenMount::initializeImpl(
 folly::Function<void()> EdenMount::fetchRootTreeBeforeCheck(RootId rootId) {
   // Runs on the overlay's own thread, which can wait for the fetch.
   return [this, rootId = std::move(rootId)] {
-    static auto context = ObjectFetchContext::getNullContextWithCauseDetail(
+    auto context = mountFetchContext(
         ObjectFetchContext::StaticCauseDetail::fromLiteral(
             "EdenMount::fetchRootTreeBeforeCheck"));
     getStats()->increment(&OverlayStats::mountWithoutRootTreeFetched);
@@ -486,7 +512,7 @@ ImmediateFuture<TreeInodePtr> EdenMount::createRootInode(
   }
   if (!tree) {
     getStats()->increment(&OverlayStats::mountWithoutRootTreeFetched);
-    static auto context = ObjectFetchContext::getNullContextWithCauseDetail(
+    auto context = mountFetchContext(
         ObjectFetchContext::StaticCauseDetail::fromLiteral(
             "EdenMount::createRootInode"));
     return objectStore_->getRootTree(rootId, context)
@@ -952,7 +978,8 @@ ImmediateFuture<SetPathObjectIdResultAndTimes> EdenMount::setPathsToObjectIds(
                              [ctx,
                               treeInode = std::move(targetTreeInode),
                               tree = std::move(incomingTree)]()
-                                 -> folly::coro::Task<CheckoutSubtreeResult> {
+                                 -> folly::coro::movable_task<
+                                     CheckoutSubtreeResult> {
                                co_return co_await treeInode->co_checkout(
                                    ctx.get(), nullptr, tree);
                              })
@@ -963,7 +990,7 @@ ImmediateFuture<SetPathObjectIdResultAndTimes> EdenMount::setPathsToObjectIds(
               // @lint-ignore CLANGTIDY
               // facebook-folly-coro-return-captures-local-var
               return folly::coro::co_invoke(
-                         [ctx]() -> folly::coro::Task<
+                         [ctx]() -> folly::coro::movable_task<
                                      std::vector<CheckoutConflict>> {
                            co_return co_await ctx->co_flush();
                          })
@@ -1579,7 +1606,7 @@ ImmediateFuture<InodePtr> EdenMount::getInodeSlow(
   return ImmediateFuture{
       // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
       folly::coro::co_invoke(
-          [this](auto&&... args) -> folly::coro::Task<InodePtr> {
+          [this](auto&&... args) -> folly::coro::movable_task<InodePtr> {
             co_return co_await co_getInodeSlow(
                 std::forward<decltype(args)>(args)...);
           },
@@ -1649,7 +1676,7 @@ ImmediateFuture<VirtualInode> EdenMount::getVirtualInode(
   return ImmediateFuture{
       // @lint-ignore CLANGTIDY facebook-folly-coro-return-captures-local-var
       folly::coro::co_invoke(
-          [this](auto&&... args) -> folly::coro::Task<VirtualInode> {
+          [this](auto&&... args) -> folly::coro::movable_task<VirtualInode> {
             co_return co_await co_getVirtualInode(
                 std::forward<decltype(args)>(args)...);
           },
@@ -2126,16 +2153,14 @@ folly::coro::now_task<CheckoutResult> EdenMount::co_checkout(
     XLOG(DBG7, "Checkout: getRoots");
     auto [fromTreeRes, toTreeRes] = co_await folly::coro::collectAll(
         folly::coro::co_invoke(
-            [this,
-             oldParent,
-             ctx]() -> folly::coro::Task<ObjectStore::GetRootTreeResult> {
+            [this, oldParent, ctx]()
+                -> folly::coro::movable_task<ObjectStore::GetRootTreeResult> {
               co_return co_await objectStore_->co_getRootTree(
                   oldParent, ctx->getFetchContext());
             }),
         folly::coro::co_invoke(
-            [this,
-             snapshotId,
-             ctx]() -> folly::coro::Task<ObjectStore::GetRootTreeResult> {
+            [this, snapshotId, ctx]()
+                -> folly::coro::movable_task<ObjectStore::GetRootTreeResult> {
               co_return co_await objectStore_->co_getRootTree(
                   snapshotId, ctx->getFetchContext());
             }));
@@ -2658,7 +2683,8 @@ std::unique_ptr<FuseChannel, FsChannelDeleter> makeFuseChannel(
       edenConfig->experimentalFuseIoUringSkipSelfWakeup.getValue(),
       edenConfig->fuseIoUringPreCreateQueues.getValue(),
       edenConfig->fuseNumInvalidationThreads.getValue(),
-      edenConfig->fuseBusyPoll.getValue());
+      edenConfig->fuseBusyPoll.getValue(),
+      edenConfig->experimentalFuseAtomicRequestCount.getValue());
 }
 } // namespace
 #endif
@@ -3066,22 +3092,97 @@ folly::Future<folly::Unit> EdenMount::takeoverFuse(
 #endif
 }
 
+std::optional<std::string> EdenMount::getTakeoverRefusal(
+    uint64_t capabilities) const {
+  auto channel = channel_.load();
+  if (channel) {
+    if (channel->canTakeover(capabilities)) {
+      return std::nullopt;
+    }
+  } else if (
+      !isSafeForInodeAccess() || !shouldBeOrIsFSKitChannel() ||
+      (capabilities & TakeoverCapabilities::FSKIT)) {
+    return std::nullopt;
+  }
+  return fmt::format(
+      "takeover peer cannot receive {} mount {}",
+      channel ? channel->getName() : "fskit",
+      getPath());
+}
+
+folly::Future<folly::Unit> EdenMount::takeoverFsKit(
+    FSKitChannelData takeoverData) {
+#ifdef EDEN_HAVE_FSKIT
+  transitionState(State::INITIALIZED, State::STARTING);
+
+  folly::Promise<folly::Unit>* mountPromise = nullptr;
+  auto initialized = folly::makeFutureWith([&] {
+    mountPromise = &beginMount();
+    serverState_->getFaultInjector().check(
+        "failMountInitialization", getPath().view());
+    auto channel =
+        std::unique_ptr<FSKitRpcChannel, FsChannelDeleter>(new FSKitRpcChannel(
+            std::move(takeoverData.fd),
+            EdenDispatcherFactory::makeFSKitDispatcher(this),
+            serverState_->getProcessInfoCache(),
+            getEdenConfig()->fskitRpcPeerTimeout.getValue(),
+            getEdenConfig()->fskitNumDispatcherThreads.getValue(),
+            getEdenConfig()->maxFsChannelInflightRequests.getValue(),
+            FSKitRpcChannel::TakeoverState{
+                takeoverData.protocolVersion,
+                takeoverData.features,
+                std::move(takeoverData.unreadBytes),
+                takeoverData.invalidationSequences,
+                takeoverData.limits}));
+    auto* rpcChannel = channel.get();
+    // initialize() starts serving the requests that the old channel left
+    // unread, and they can invalidate through the mount's channel. So the
+    // mount gets the channel first. One that fails to start stays until
+    // destroy(), like any mount's channel: other threads use the mount's
+    // channel without owning it.
+    setChannel(FsChannelPtr{std::move(channel)});
+    return rpcChannel->initialize();
+  });
+  return std::move(initialized)
+      .thenValue(
+          [self = shared_from_this(), mountPromise](StopFuture stopFuture) {
+            self->fsChannelInitSuccessful(std::move(stopFuture));
+            mountPromise->setValue();
+          })
+      .thenError([self = shared_from_this(),
+                  mountPromise](folly::exception_wrapper&& ew) {
+        self->transitionToFsChannelInitializationErrorState();
+        if (mountPromise) {
+          mountPromise->setException(ew);
+        }
+        return folly::makeFuture<folly::Unit>(std::move(ew));
+      });
+#else
+  (void)takeoverData;
+  return folly::makeFuture<folly::Unit>(std::system_error(
+      ENOTSUP,
+      std::generic_category(),
+      "FSKit mounts are only supported on macOS"));
+#endif
+}
+
 folly::Future<folly::Unit> EdenMount::takeoverNfs(NfsChannelData takeoverData) {
 #ifndef _WIN32
   transitionState(State::INITIALIZED, State::STARTING);
   try {
     beginMount().setValue();
 
+    auto self = shared_from_this();
     return makeNfsChannel(this, std::move(takeoverData.nfsdSocketFd))
-        .thenValue([this](NfsServer::NfsMountInfo mountInfo) {
+        .thenValue([self](NfsServer::NfsMountInfo mountInfo) {
           auto& channel = mountInfo.nfsd;
 
           auto stopFuture = channel->getStopFuture();
-          this->setChannel(std::move(channel));
-          this->fsChannelInitSuccessful(std::move(stopFuture));
+          self->setChannel(std::move(channel));
+          self->fsChannelInitSuccessful(std::move(stopFuture));
         })
-        .thenError([this](auto&& err) {
-          this->transitionToFsChannelInitializationErrorState();
+        .thenError([self = std::move(self)](auto&& err) {
+          self->transitionToFsChannelInitializationErrorState();
           return folly::makeFuture<folly::Unit>(std::move(err));
         });
   } catch (const std::exception& err) {

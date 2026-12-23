@@ -13,6 +13,7 @@
 #include <system_error>
 #include <thread>
 #include "eden/common/utils/UnboundedQueueExecutor.h"
+#include "eden/fs/inodes/TreeInode.h"
 #include "eden/fs/testharness/FakeBackingStore.h"
 #include "eden/fs/testharness/FakeFuse.h"
 #include "eden/fs/testharness/FakeTreeBuilder.h"
@@ -22,7 +23,7 @@
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/logging/xlog.h>
-#include <folly/test/TestUtils.h>
+#include <folly/testing/TestUtils.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -60,6 +61,19 @@ FakeFuse::Response recvResponseAndDrain(
       }
       std::this_thread::sleep_for(10ms);
     }
+  }
+}
+
+// Closes the FakeFuse device and waits for the mount's FUSE channel to stop.
+void closeFuseAndWait(TestMount& testMount, FakeFuse& fuse) {
+  fuse.close();
+  auto fuseCompletionFuture =
+      testMount.getEdenMount()->getFsChannelCompletionFuture();
+  const auto deadline = std::chrono::steady_clock::now() + kWaitTimeout;
+  while (!fuseCompletionFuture.isReady()) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "fuse completion future not ready within timeout";
+    testMount.drainServerExecutor();
   }
 }
 
@@ -153,16 +167,72 @@ TEST(FuseTest, restrictedTreeLookupUsesAclTtl) {
   EXPECT_EQ(42, entry.entry_valid);
   EXPECT_EQ(0, entry.entry_valid_nsec);
 
-  fuse->close();
-  auto fuseCompletionFuture =
-      testMount.getEdenMount()->getFsChannelCompletionFuture();
-  auto deadline = std::chrono::steady_clock::now() + kWaitTimeout;
-  do {
-    if (std::chrono::steady_clock::now() > deadline) {
-      FAIL() << "fuse completion future not ready within timeout";
-    }
-    testMount.drainServerExecutor();
-  } while (!fuseCompletionFuture.isReady());
+  closeFuseAndWait(testMount, *fuse);
+}
+
+TEST(FuseTest, createReturnsEntryAndOpenResult) {
+  TestMount testMount{FakeTreeBuilder{}};
+  auto fuse = make_shared<FakeFuse>();
+  testMount.startFuseAndWait(fuse);
+
+  struct {
+    fuse_create_in create;
+    char name[4];
+  } arg{{}, "new"};
+  arg.create.mode = S_IFREG | 0644;
+  auto id = fuse->sendRequest(FUSE_CREATE, FUSE_ROOT_ID, arg);
+  auto response = recvResponseAndDrain(testMount, fuse);
+  EXPECT_EQ(id, response.header.unique);
+  ASSERT_EQ(0, response.header.error);
+  ASSERT_EQ(
+      sizeof(fuse_entry_out) + sizeof(fuse_open_out), response.body.size());
+
+  fuse_entry_out entry{};
+  fuse_open_out open{};
+  std::memcpy(&entry, response.body.data(), sizeof(entry));
+  std::memcpy(&open, response.body.data() + sizeof(entry), sizeof(open));
+  auto inode = testMount.getInode("new");
+  EXPECT_EQ(inode->getNodeId().get(), entry.nodeid);
+  EXPECT_EQ(1u, inode->debugGetFsRefcount());
+  EXPECT_EQ(0u, open.fh);
+  EXPECT_EQ(FOPEN_KEEP_CACHE, open.open_flags);
+  closeFuseAndWait(testMount, *fuse);
+}
+
+TEST(FuseTest, lookupTakesOneFsReference) {
+  FakeTreeBuilder builder;
+  builder.setFile("dir/file.txt", "contents");
+  TestMount testMount{builder};
+  auto fuse = make_shared<FakeFuse>();
+  testMount.startFuseAndWait(fuse);
+
+  fuse->sendLookup(FUSE_ROOT_ID, "dir");
+  EXPECT_EQ(0, recvResponseAndDrain(testMount, fuse).header.error);
+
+  // The kernel holds this reference until it sends FORGET.
+  EXPECT_EQ(1u, testMount.getTreeInode("dir")->debugGetFsRefcount());
+  closeFuseAndWait(testMount, *fuse);
+}
+
+TEST(FuseTest, timedOutLookupTakesNoFsReference) {
+  FakeTreeBuilder builder;
+  builder.setFile("dir/file.txt", "contents");
+  TestMount testMount{builder, /*startReady=*/false};
+  testMount.updateEdenConfig({{"fuse:request-timeout", "10ms"}});
+  auto fuse = make_shared<FakeFuse>();
+  testMount.startFuseAndWait(fuse);
+
+  // Loading "dir" waits on the backing store until after the timeout.
+  fuse->sendLookup(FUSE_ROOT_ID, "dir");
+  EXPECT_EQ(-ETIMEDOUT, recvResponseAndDrain(testMount, fuse).header.error);
+  builder.setReady("dir");
+  // The lookup handler finishes now, after its request timed out.
+  EXPECT_GT(testMount.drainServerExecutor(), 0u);
+
+  // The kernel was told ETIMEDOUT and never learns this inode, so the late
+  // lookup takes no reference.
+  EXPECT_EQ(0u, testMount.getTreeInode("dir")->debugGetFsRefcount());
+  closeFuseAndWait(testMount, *fuse);
 }
 
 // Test destroying the EdenMount object while FUSE initialization is still

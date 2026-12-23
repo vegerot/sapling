@@ -112,6 +112,11 @@ mononoke_queries! {
     ) -> (String, Option<i64>) {
         "SELECT {name}, MAX(id) FROM union_list_test WHERE repo_id = {repo_id} AND name = {name}"
     }
+
+    // No test creates this table, so the query always fails.
+    read XdbTelemetryErrorQuery(id: RepositoryId) -> (i64) {
+        "SELECT x FROM xdb_telemetry_missing_table WHERE id = {id}"
+    }
 }
 
 #[cfg(fbcode_build)]
@@ -141,6 +146,8 @@ mod facebook {
     use sql::mysql::MysqlQueryTelemetry;
     use sql_tests_lib::mysql_test_lib::TEST_XDB_NAME;
     use sql_tests_lib::mysql_test_lib::setup_mysql_test_connection;
+    use stats_facebook::service_data::ServiceData;
+    use stats_facebook::service_data::get_service_data_singleton;
 
     use super::*;
     use crate::Connection;
@@ -1127,6 +1134,73 @@ mod facebook {
         check_union_list_query(fb, connection).await
     }
 
+    #[mononoke::test]
+    fn test_client_request_info_sql_comment() -> Result<()> {
+        use crate::_macro_internal::client_request_info_sql_comment;
+
+        let cri = ClientRequestInfo::new_ext(ClientEntryPoint::Tests, r"a*/b/*c\*d".to_string());
+        let comment = client_request_info_sql_comment(&cri)?;
+        assert!(
+            !comment.contains("*/") && !comment.contains("/*"),
+            "the comment must not contain a comment delimiter: {comment}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientRequestInfo>(&comment)?,
+            cri,
+            "the comment still parses to the same value"
+        );
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn test_correlator_cannot_end_query_comment_mysql(fb: FacebookInit) -> Result<()> {
+        let master_sql_connection: sql::Connection = setup_mysql_test_connection(
+            fb,
+            Some(
+                "CREATE TABLE IF NOT EXISTS union_list_test(
+                     repo_id INT UNSIGNED NOT NULL,
+                     name VARCHAR(255) NOT NULL,
+                     id BIGINT NOT NULL,
+                     PRIMARY KEY (repo_id, name, id)
+                 )",
+            ),
+            InstanceRequirement::Master,
+        )
+        .await?;
+        let connection = Connection {
+            inner: master_sql_connection,
+            shard_name: TEST_XDB_NAME.to_string(),
+        };
+
+        let cri = ClientRequestInfo::new_ext(
+            ClientEntryPoint::Tests,
+            "*/ SELECT 45, NULL, 'injected', 0 UNION ALL /*".to_string(),
+        );
+        let mut metadata = Metadata::default();
+        metadata.add_client_info(ClientInfo::new_with_client_request_info(cri));
+        let sql_query_tel = SqlQueryTelemetry::new(fb, metadata, None);
+
+        let rows =
+            TestQuery::query(&connection, sql_query_tel.clone(), &"a".to_string(), &1).await?;
+        assert_eq!(
+            rows,
+            vec![(44, None, "a".to_string(), 1)],
+            "only the real query runs"
+        );
+
+        let absent = "absent".to_string();
+        let rows = UnionListMaxId::query(
+            &connection,
+            sql_query_tel,
+            &RepositoryId::new(1),
+            std::slice::from_ref(&absent),
+        )
+        .await?;
+        assert_eq!(rows, vec![(absent, None)], "only the real query runs");
+
+        Ok(())
+    }
+
     /// Runs a query that always fails with `make_err()` through the retry wrapper and returns
     /// how many times it was executed.
     async fn count_executions_of_failing_query(
@@ -1211,6 +1285,76 @@ mod facebook {
             !crate::is_lock_wait_timeout(&anyhow!("Lock wait timeout exceeded")),
             "only a MySQL error with errno 1205 counts"
         );
+    }
+
+    /// Runs a query, a failing query, a committed transaction and a failing
+    /// query inside a transaction. With SQL telemetry on, these log 5
+    /// `MononokeXdbTelemetry` rows: one per query, error and commit.
+    async fn run_telemetry_test_queries(
+        connection: &Connection,
+        sql_query_tel: SqlQueryTelemetry,
+    ) -> Result<()> {
+        WriteQuery1::query(connection, sql_query_tel.clone(), &[(&1i64,)]).await?;
+        XdbTelemetryErrorQuery::query(connection, sql_query_tel.clone(), &RepositoryId::new(1))
+            .await
+            .expect_err("the table doesn't exist");
+
+        let txn = connection.start_transaction(sql_query_tel.clone()).await?;
+        let (txn, _res) = ReadQuery1::query_with_transaction(txn, &RepositoryId::new(1)).await?;
+        txn.commit().await?;
+
+        let txn = connection.start_transaction(sql_query_tel).await?;
+        XdbTelemetryErrorQuery::query_with_transaction(txn, &RepositoryId::new(1))
+            .await
+            .err()
+            .expect("the table doesn't exist");
+        Ok(())
+    }
+
+    #[mononoke::fbinit_test]
+    async fn test_disabled_sql_telemetry_logs_no_rows_or_samples(fb: FacebookInit) -> Result<()> {
+        // buck2 runs each test case in its own process, so this doesn't reach
+        // the tests that expect rows and samples.
+        crate::disable_sql_telemetry();
+        let TelemetryTestData {
+            connections,
+            sql_query_tel,
+            temp_path,
+            mock_transport,
+            ..
+        } = setup_scuba_logging_test(fb).await?;
+
+        run_telemetry_test_queries(&connections.write_connection, sql_query_tel).await?;
+
+        assert_eq!(
+            mock_transport.message_count(),
+            0,
+            "no MononokeXdbTelemetry row is logged once SQL telemetry is disabled"
+        );
+
+        // The setup deletes the file again, and only a logged sample recreates it.
+        let scuba_log = match std::fs::read_to_string(&temp_path) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        assert!(
+            scuba_log.is_empty(),
+            "no sampled Scuba telemetry is logged once SQL telemetry is disabled"
+        );
+
+        stats::thread_local_aggregator::schedule_stats_on_stream_preview(futures::stream::once(
+            async {},
+        ))
+        .await;
+        assert_eq!(
+            get_service_data_singleton(fb).get_counter(&format!(
+                "mononoke.sql_telemetry.{TEST_XDB_NAME}.success.sum"
+            )),
+            Some(2),
+            "the success counter still counts both successful queries"
+        );
+        Ok(())
     }
 
     async fn setup_scuba_logging_test(fb: FacebookInit) -> Result<TelemetryTestData> {
