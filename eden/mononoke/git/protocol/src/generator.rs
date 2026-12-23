@@ -92,11 +92,23 @@ mod tag_tests;
 #[cfg(test)]
 mod tests;
 
-/// Prune only relative deepens of one existing shallow tip to one new boundary.
+fn absolute_depth_pruning_enabled(repo_name: &str) -> bool {
+    justknobs::eval(
+        "scm/mononoke:git_boundary_pruning_for_absolute_depth",
+        None,
+        Some(repo_name),
+    )
+}
+
+/// Prune one new boundary against the tree of the client's only `have`, when that
+/// `have` is a shallow commit of the client: a relative deepen of its one shallow
+/// tip, or, when the JustKnob is on for the repo, a depth counted from the one
+/// wanted commit.
 /// External bases require both negotiated thin packs and a ref-capable writer.
 async fn boundary_client_tree(
     fetch_container: &FetchContainer,
     request: &FetchRequest,
+    repo_name: &str,
 ) -> Result<Option<GitTreeId>> {
     let ([have], [want]) = (request.bases.as_slice(), request.heads.as_slice()) else {
         return Ok(None);
@@ -104,27 +116,58 @@ async fn boundary_client_tree(
     let Some(shallow_info) = fetch_container.shallow_info.as_ref() else {
         return Ok(None);
     };
-    let ([client], [_boundary]) = (
-        shallow_info.client_shallow.as_slice(),
-        shallow_info.packfile_commits.boundary_commits.as_slice(),
-    ) else {
+    let [_boundary] = shallow_info.packfile_commits.boundary_commits.as_slice() else {
         return Ok(None);
     };
-    if have != want
-        || client.oid() != *have
-        || fetch_container.filter.is_some()
+    if fetch_container.filter.is_some()
         || !request.include_out_of_pack_deltas
         || request.delta_form != DeltaForm::RefAndOffset
-        || !matches!(request.shallow_variant, ShallowVariant::FromClientWithDepth(depth) if depth > 0)
     {
+        return Ok(None);
+    }
+    let client_shallow = shallow_info.client_shallow.as_slice();
+    let absolute_depth = matches!(
+        request.shallow_variant,
+        ShallowVariant::FromServerWithDepth(_)
+    );
+    let have_is_client_shallow = match request.shallow_variant {
+        ShallowVariant::FromClientWithDepth(depth) => {
+            depth > 0 && have == want && matches!(client_shallow, [client] if client.oid() == *have)
+        }
+        ShallowVariant::FromServerWithDepth(_) => {
+            // Git does not send the previous filter. A promisor client can lazy-fetch
+            // omitted objects, or fetch with --refetch (without haves) to hydrate the tip.
+            absolute_depth_pruning_enabled(repo_name)
+                && client_shallow.iter().any(|client| client.oid() == *have)
+        }
+        ShallowVariant::None
+        | ShallowVariant::FromServerWithTime(_)
+        | ShallowVariant::FromServerExcludingRefs(_) => false,
+    };
+    if !have_is_client_shallow {
         return Ok(None);
     }
     let tree = fetch_non_blob_git_object(&fetch_container.ctx, &fetch_container.blobstore, have)
         .await
-        .with_context(|| format!("Error fetching client shallow commit {have:?}"))?
-        .with_parsed_as_commit(|commit| GitTreeId(commit.tree()))
-        .ok_or_else(|| anyhow::anyhow!("Client shallow object {have:?} is not a commit"))?;
-    Ok(Some(tree))
+        .with_context(|| format!("Error fetching client shallow commit {have:?}"))
+        .and_then(|object| {
+            object
+                .with_parsed_as_commit(|commit| GitTreeId(commit.tree()))
+                .ok_or_else(|| anyhow::anyhow!("Client shallow object {have:?} is not a commit"))
+        });
+    match tree {
+        Ok(tree) => Ok(Some(tree)),
+        Err(error) if absolute_depth => {
+            tracing::warn!(
+                repo = repo_name,
+                ?have,
+                ?error,
+                "Falling back to full shallow boundary snapshot"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Fetch and collect the tree and blob objects that are expressed as full objects
@@ -1117,7 +1160,12 @@ pub async fn fetch_response<'a>(
                 "Read".to_string(),
             );
     let fetch_container = FetchContainer {
-        boundary_client_tree: boundary_client_tree(&fetch_container, &request).await?,
+        boundary_client_tree: boundary_client_tree(
+            &fetch_container,
+            &request,
+            repo.repo_identity().name(),
+        )
+        .await?,
         ..fetch_container
     };
     progress_writer
@@ -1332,19 +1380,29 @@ pub async fn shallow_info(
         .await
         .context("Error fetching Git mappings for boundary bonsais")?,
     };
-    // Get the set of commits that are already present at the client so we don't resend them as part of this fetch
-    let mut client_commits = repo
-        .commit_graph()
-        .ancestors_difference(
-            &ctx,
-            translated_sha_bases.bonsais,
-            translated_shallow_commits.bonsais.clone(),
-        )
-        .await
-        .context("Error in fetching difference of ancestors between client haves and shallow")?
-        .into_iter()
-        .collect::<FxHashSet<_>>();
-    client_commits.extend(translated_shallow_commits.bonsais);
+    // A refetch passes shallow markers but no haves. The markers establish the
+    // client's history boundaries, not possession of their trees and blobs.
+    let client_commits = if request.bases.is_empty()
+        && !translated_shallow_commits.bonsais.is_empty()
+        && matches!(request.variant, ShallowVariant::FromServerWithDepth(_))
+        && absolute_depth_pruning_enabled(repo.repo_identity().name())
+    {
+        FxHashSet::default()
+    } else {
+        let mut client_commits = repo
+            .commit_graph()
+            .ancestors_difference(
+                &ctx,
+                translated_sha_bases.bonsais,
+                translated_shallow_commits.bonsais.clone(),
+            )
+            .await
+            .context("Error in fetching difference of ancestors between client haves and shallow")?
+            .into_iter()
+            .collect::<FxHashSet<_>>();
+        client_commits.extend(translated_shallow_commits.bonsais);
+        client_commits
+    };
     let boundaries = ancestors_within_distance
         .boundaries
         .into_iter()
