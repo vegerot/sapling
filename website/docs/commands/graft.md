@@ -4,7 +4,7 @@ sidebar_position: 17
 
 ## graft
 <!--
-  @generated SignedSource<<a40279eeda7f2336e8d59db2706a6728>>
+  @generated SignedSource<<82cf293ab44c43e064ed7e96826bc3df>>
   Run `./scripts/generate-command-markdown.py` to regenerate.
 -->
 
@@ -97,6 +97,6 @@ Returns 0 on success.
 | `-m`| `--message`| | use text as commit message|
 | `-l`| `--logfile`| | read commit message from file|
 | `-d`| `--date`| | record the specified date as commit date|
-| `-u`| `--user`| | record the specified user as committer|
+| `-u`| `--user`| | record the specified user as author|
 | `-t`| `--tool`| | specify merge tool|
 | `-n`| `--dry-run`| | do not perform actions, just print output|
